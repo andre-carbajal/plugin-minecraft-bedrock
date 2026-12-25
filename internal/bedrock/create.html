@@ -1,7 +1,7 @@
 <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Minecraft Bedrock setup</title>
 <style>form{display:grid;gap:14px}label{display:grid;gap:6px}input,select{font:inherit;min-width:0}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}.toggle{display:flex;align-items:center}[hidden]{display:none}</style>
-<form id="form"><label>Server name<input id="name" required minlength="3" maxlength="100"></label>
-<section><label>Bedrock version<select id="version" required disabled></select></label><label class="toggle"><input id="snapshots" type="checkbox">Include previews (experimental)</label></section>
+<form id="form"><label>Server name<input id="name" required minlength="3" maxlength="100"></label><label>Bedrock version<select id="version" required disabled></select></label>
+<section><label class="toggle"><input id="snapshots" type="checkbox">Include previews (experimental)</label></section>
 <div id="status" role="status">Waiting for NaviServer…</div></form>
 <script>
 'use strict';
