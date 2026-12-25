@@ -185,6 +185,29 @@ func TestLANBindingsAndOmittedCapabilities(t *testing.T) {
 		t.Fatal(cap)
 	}
 }
+
+func TestGameplayAndPerformanceBedrockSettingsValidation(t *testing.T) {
+	conf, err := configuration(sdk.ServerContext{Configuration: map[string]any{
+		"view-distance":                   float64(16),
+		"tick-distance":                   float64(6),
+		"player-idle-timeout":             float64(0),
+		"max-threads":                     float64(0),
+		"default-player-permission-level": "operator",
+		"chat-restriction":                "Dropped",
+		"force-gamemode":                  true,
+		"texturepack-required":            true,
+		"disable-custom-skins":            true,
+	}})
+	if err != nil {
+		t.Fatalf("expected extended BDS settings to validate cleanly, got %v", err)
+	}
+	if conf["player-idle-timeout"] != 0 || conf["max-threads"] != 0 || conf["view-distance"] != 16 || conf["tick-distance"] != 6 {
+		t.Fatalf("unexpected validated Bedrock performance settings: %+v", conf)
+	}
+	if _, err := configuration(sdk.ServerContext{Configuration: map[string]any{"tick-distance": float64(2)}}); err == nil {
+		t.Fatal("expected out-of-range tick-distance to be rejected")
+	}
+}
 func TestManifestDeclaresOnlyVerifiedProviderHost(t *testing.T) {
 	want := []sdk.Platform{
 		{OS: "linux", Arch: "amd64", Distribution: "ubuntu", MinVersion: "22.04"},

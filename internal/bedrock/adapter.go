@@ -72,6 +72,8 @@ func New() *Adapter {
 	}
 	return a
 }
+func numPtr(v float64) *float64 { return &v }
+
 func Manifest() sdk.Manifest {
 	return sdk.Manifest{
 		SchemaVersion: 1, ID: ID, Name: "Minecraft Bedrock", Version: PluginVersion,
@@ -96,21 +98,30 @@ func Manifest() sdk.Manifest {
 				{Name: "lan-ipv6", Protocol: "udp", Host: "::", Port: 19133, When: map[string]any{"transport": "raknet", "enable-lan-visibility": true}},
 			},
 			Configuration: sdk.Schema{Type: "object", Properties: map[string]sdk.Schema{
-				"transport":             {Type: "string", Default: "nethernet", Enum: []any{"nethernet", "raknet"}},
-				"server-ip":             {Type: "string", Default: ""},
-				"server-udp-ports":      {Type: "string", Default: "19133-19142", Description: "Automatically allocated local UDP gameplay range for NetherNet (one port per max-player slot); NAT providers may translate it."},
-				"server-name":           {Type: "string", Default: "Dedicated Server"},
-				"gamemode":              {Type: "string", Default: "survival", Enum: []any{"survival", "creative", "adventure"}},
-				"difficulty":            {Type: "string", Default: "easy", Enum: []any{"peaceful", "easy", "normal", "hard"}},
-				"server-port":           {Type: "integer", Default: 19132},
-				"server-portv6":         {Type: "integer", Default: 19133},
-				"enable-lan-visibility": {Type: "boolean", Default: false},
-				"level-name":            {Type: "string", Default: "Bedrock level"},
-				"max-players":           {Type: "integer", Default: 10},
-				"online-mode":           {Type: "boolean", Default: true},
-				"allow-list":            {Type: "boolean", Default: false},
-				"allow-cheats":          {Type: "boolean", Default: false},
-				"includeSnapshots":      {Type: "boolean", Default: false},
+				"server-name":                     {Type: "string", Title: "Server Name", Default: "Dedicated Server", Description: "Display name shown in the in-game server list (semicolons are not allowed)."},
+				"gamemode":                        {Type: "string", Title: "Game Mode", Default: "survival", Enum: []any{"survival", "creative", "adventure"}, Description: "Default game mode for new players."},
+				"difficulty":                      {Type: "string", Title: "Difficulty", Default: "easy", Enum: []any{"peaceful", "easy", "normal", "hard"}, Description: "World difficulty level."},
+				"level-name":                      {Type: "string", Title: "World Name", Default: "Bedrock level", Description: "World folder name stored inside /worlds."},
+				"default-player-permission-level": {Type: "string", Title: "Default Permission", Default: "member", Enum: []any{"visitor", "member", "operator"}, Description: "Permission level assigned to players when they first join."},
+				"chat-restriction":                {Type: "string", Title: "Chat Restriction", Default: "None", Enum: []any{"None", "Dropped", "Disabled"}, Description: "Restriction applied to in-game player chat."},
+				"max-players":                     {Type: "integer", Title: "Max Players", Default: 10, Minimum: numPtr(1), Maximum: numPtr(1000), Description: "Maximum number of connected players."},
+				"view-distance":                   {Type: "integer", Title: "View Distance", Default: 32, Minimum: numPtr(5), Maximum: numPtr(96), Description: "Maximum allowed view distance in chunks."},
+				"tick-distance":                   {Type: "integer", Title: "Tick Distance", Default: 4, Minimum: numPtr(4), Maximum: numPtr(12), Description: "Chunks around players that are actively ticked (4–12)."},
+				"player-idle-timeout":             {Type: "integer", Title: "Idle Kick Timeout (min)", Default: 30, Minimum: numPtr(0), Maximum: numPtr(1440), Description: "Minutes before kicking idle players (0 disables auto-kick)."},
+				"max-threads":                     {Type: "integer", Title: "Max Threads", Default: 8, Minimum: numPtr(0), Maximum: numPtr(64), Description: "Maximum worker threads the server tries to use (0 for automatic)."},
+				"online-mode":                     {Type: "boolean", Title: "Online Mode", Default: true, Description: "Require players to authenticate with Xbox Live."},
+				"allow-list":                      {Type: "boolean", Title: "Allowlist", Default: false, Description: "Only allow players listed in allowlist.json to join."},
+				"allow-cheats":                    {Type: "boolean", Title: "Allow Cheats", Default: false, Description: "Allow commands and cheats in-game."},
+				"force-gamemode":                  {Type: "boolean", Title: "Force Game Mode", Default: false, Description: "Force players into the configured game mode instead of the world's saved mode."},
+				"texturepack-required":            {Type: "boolean", Title: "Require Resource Packs", Default: false, Description: "Require clients to accept the server's resource packs."},
+				"disable-custom-skins":            {Type: "boolean", Title: "Disable Custom Skins", Default: false, Description: "Disable custom skins outside Marketplace assets."},
+				"transport":                       {Type: "string", Default: "nethernet", Enum: []any{"nethernet", "raknet"}},
+				"server-ip":                       {Type: "string", Default: ""},
+				"server-udp-ports":                {Type: "string", Default: "19133-19142", Description: "Automatically allocated local UDP gameplay range for NetherNet (one port per max-player slot); NAT providers may translate it."},
+				"server-port":                     {Type: "integer", Default: 19132},
+				"server-portv6":                   {Type: "integer", Default: 19133},
+				"enable-lan-visibility":           {Type: "boolean", Default: false},
+				"includeSnapshots":                {Type: "boolean", Default: false},
 			}},
 		}},
 	}
@@ -176,7 +187,13 @@ func configuration(c sdk.ServerContext) (map[string]any, error) {
 				}
 				n = int(f)
 			}
-			if n < 1 || (strings.HasPrefix(k, "server-port") && n > 65535) {
+			if s.Minimum != nil && float64(n) < *s.Minimum {
+				return nil, fmt.Errorf("invalid %s", k)
+			}
+			if s.Maximum != nil && float64(n) > *s.Maximum {
+				return nil, fmt.Errorf("invalid %s", k)
+			}
+			if s.Minimum == nil && (n < 1 || (strings.HasPrefix(k, "server-port") && n > 65535)) {
 				return nil, fmt.Errorf("invalid %s", k)
 			}
 			out[k] = n
