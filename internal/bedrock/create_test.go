@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -127,7 +129,11 @@ func TestCreationHTMLUsesInjectedThemeAndExercisesDraftLifecycle(t *testing.T) {
 	if err != nil {
 		t.Skip("Node unavailable: embedded HTML behavior fixture not executed")
 	}
-	cmd := exec.Command(node, "create_test.cjs", "create.html")
+	htmlPath := filepath.Join(t.TempDir(), "create.html")
+	if err := os.WriteFile(htmlPath, CreationHTML, 0644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, "create_test.cjs", htmlPath)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("embedded HTML behavior failed: %v\n%s", err, output)
 	}

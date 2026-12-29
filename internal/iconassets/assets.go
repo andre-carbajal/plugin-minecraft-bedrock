@@ -2,8 +2,9 @@ package iconassets
 
 import (
 	"embed"
-	"os"
 	"path/filepath"
+
+	sdk "github.com/andre-carbajal/naviserver-plugin-sdk"
 )
 
 const Bedrock = "minecraft-bedrock.png"
@@ -12,13 +13,5 @@ const Bedrock = "minecraft-bedrock.png"
 var files embed.FS
 
 func WriteBedrock(directory string) error {
-	data, err := files.ReadFile(Bedrock)
-	if err != nil {
-		return err
-	}
-	target := filepath.Join(directory, "assets", Bedrock)
-	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-		return err
-	}
-	return os.WriteFile(target, data, 0644)
+	return sdk.WriteEmbeddedFS(files, filepath.Join(directory, "assets"))
 }

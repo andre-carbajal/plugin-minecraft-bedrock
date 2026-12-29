@@ -26,8 +26,8 @@ import (
 	"time"
 
 	sdk "github.com/andre-carbajal/naviserver-plugin-sdk"
+	"github.com/andre-carbajal/naviserver-plugin-sdk/properties"
 	"github.com/andre-carbajal/plugin-minecraft-bedrock/internal/iconassets"
-	"github.com/andre-carbajal/plugin-minecraft-bedrock/internal/shared"
 )
 
 var PluginVersion = "1.0.0"
@@ -130,18 +130,7 @@ func requirements() []sdk.ConsentRequirement {
 	return []sdk.ConsentRequirement{{ID: "minecraft-eula", Title: "Minecraft EULA", URL: "https://www.minecraft.net/en-us/eula", Version: "current"}, {ID: "minecraft-privacy", Title: "Minecraft Privacy Policy", URL: "https://privacy.microsoft.com/privacystatement", Version: "current"}}
 }
 func accepted(c sdk.ServerContext) bool {
-	for _, q := range requirements() {
-		found := false
-		for _, r := range c.Consent {
-			if r.ID == q.ID && r.Version == q.Version && r.UserID != "" && r.AcceptedAt != "" {
-				found = true
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
+	return sdk.HasAllConsents(c.Consent, requirements())
 }
 func (a *Adapter) host() error {
 	if a.Arch != "amd64" {
@@ -238,7 +227,7 @@ func configuration(c sdk.ServerContext) (map[string]any, error) {
 }
 
 func reportProgress(ctx context.Context, c sdk.ServerContext, percent float64, message string) {
-	shared.ReportProgress(ctx, c, percent, message)
+	sdk.ReportServerProgress(ctx, c, percent, message)
 }
 
 func endpoints(conf map[string]any) []sdk.Endpoint {
@@ -305,6 +294,35 @@ func (a *Adapter) Handle(ctx context.Context, m string, p json.RawMessage) (any,
 		return map[string]any{"versions": versions}, nil
 	}
 	switch m {
+	case sdk.MethodTunnelDescribe:
+		var c sdk.ServerContext
+		if err := json.Unmarshal(p, &c); err != nil {
+			return nil, err
+		}
+		transport := strings.ToLower(strings.TrimSpace(sdk.ConfigString(c.Configuration, "transport", "nethernet")))
+		proto := "both"
+		playitType := "nethernet-with-signaling"
+		if transport == "raknet" {
+			proto = "udp"
+			playitType = "minecraft-bedrock"
+		}
+		localPort := c.Port
+		if localPort <= 0 {
+			localPort = sdk.ConfigInt(c.Configuration, "server-port", 19132)
+		}
+		return sdk.TunnelDescriptor{
+			Supported:     false,
+			Protocol:      proto,
+			LocalIP:       sdk.ConfigString(c.Configuration, "server-ip", ""),
+			LocalPort:     localPort,
+			ProviderHints: map[string]string{"playit.tunnelType": playitType},
+		}, nil
+	case sdk.MethodTunnelSync:
+		var req sdk.TunnelSyncRequest
+		if err := json.Unmarshal(p, &req); err != nil {
+			return nil, err
+		}
+		return syncNetherNetTunnel(req)
 	case "restore.prepare":
 		var restore sdk.RestoreContext
 		if err := json.Unmarshal(p, &restore); err != nil {
@@ -761,33 +779,25 @@ func (a *Adapter) install(ctx context.Context, c sdk.ServerContext, update bool,
 		return "", err
 	}
 	progress(80, "Preparing replacement")
-	rollback := merged + "-previous"
-	if err = os.Rename(c.Directory, rollback); err != nil {
-		return "", err
-	}
-	if err = os.Rename(merged, c.Directory); err != nil {
-		if restore := os.Rename(rollback, c.Directory); restore != nil {
-			return "", fmt.Errorf("replacement failed: %v; rollback failed: %w", err, restore)
-		}
+	if err = sdk.SwapDirectory(c.Directory, merged); err != nil {
 		return "", err
 	}
 	progress(95, "Applying version update")
-	if err = os.RemoveAll(rollback); err != nil {
-		return "", fmt.Errorf("updated but previous directory cleanup failed: %w", err)
-	}
 	progress(100, "Update complete")
 	return version, nil
 }
 func writeProperties(dir string, conf map[string]any) error {
-	var b strings.Builder
+	f := &properties.File{}
+	updates := make(map[string]string, len(conf))
 	for k, v := range conf {
-		fmt.Fprintf(&b, "%s=%v\n", k, v)
+		updates[k] = fmt.Sprintf("%v", v)
 	}
-	return os.WriteFile(filepath.Join(dir, "server.properties"), []byte(b.String()), 0600)
+	f.SetMany(updates)
+	return f.WriteAtomic(filepath.Join(dir, "server.properties"))
 }
 
 func copyTree(ctx context.Context, src, dst string, runtimeOnly bool) error {
-	return shared.CopyDir(ctx, src, dst, shared.CopyDirOptions{
+	return sdk.CopyDir(ctx, src, dst, sdk.CopyDirOptions{
 		Skip: func(rel string, _ os.DirEntry) bool {
 			if !runtimeOnly {
 				return false
@@ -869,53 +879,81 @@ func readProperties(dir, version string) (map[string]any, error) {
 }
 func applyProperties(dir string, conf map[string]any) error {
 	path := filepath.Join(dir, "server.properties")
-	b, err := os.ReadFile(path)
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	f, err := properties.ParseFile(path)
 	if err != nil {
 		return err
 	}
-	lines := strings.Split(string(b), "\n")
-	seen := map[string]bool{}
-	for i, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		kv := strings.SplitN(line, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		key := strings.TrimSpace(kv[0])
-		if v, ok := conf[key]; ok {
-			if seen[key] {
-				lines[i] = "# NaviServer consolidated duplicate " + key
-				continue
-			}
-			lines[i] = fmt.Sprintf("%s=%v", key, v)
-			seen[key] = true
-		}
-	}
+	updates := make(map[string]string, len(conf))
 	for key, v := range conf {
-		if !seen[key] {
-			lines = append(lines, fmt.Sprintf("%s=%v", key, v))
-		}
+		updates[key] = fmt.Sprintf("%v", v)
 	}
-	tmp, err := os.CreateTemp(dir, ".properties-")
+	f.SetMany(updates)
+	return f.WriteAtomic(path)
+}
+
+func isLoopbackAddress(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	return ip != nil && ip.IsLoopback()
+}
+
+func syncNetherNetTunnel(req sdk.TunnelSyncRequest) (sdk.TunnelSyncResult, error) {
+	transport := strings.ToLower(strings.TrimSpace(sdk.ConfigString(req.Configuration, "transport", "nethernet")))
+	if transport != "nethernet" || strings.TrimSpace(req.Directory) == "" {
+		return sdk.TunnelSyncResult{Handled: false}, nil
+	}
+	propsPath := filepath.Join(req.Directory, "server.properties")
+	if _, err := os.Stat(propsPath); err != nil {
+		return sdk.TunnelSyncResult{Handled: false}, err
+	}
+	f, err := properties.ParseFile(propsPath)
 	if err != nil {
-		return err
+		return sdk.TunnelSyncResult{Handled: false}, err
 	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if _, err = tmp.WriteString(strings.Join(lines, "\n")); err != nil {
-		tmp.Close()
-		return err
+
+	localPort := req.LocalPort
+	if localPort <= 0 {
+		localPort = req.Port
 	}
-	if err = tmp.Close(); err != nil {
-		return err
+	if localPort <= 0 {
+		localPort = sdk.ConfigInt(req.Configuration, "server-port", 19132)
 	}
-	return os.Rename(name, path)
+
+	updates := map[string]string{
+		"server-public-ip": "",
+	}
+	if req.Active && strings.TrimSpace(req.PublicAddress) != "" {
+		updates["server-udp-ports"] = strconv.Itoa(localPort)
+		fileIP, _ := f.Get("server-ip")
+		if isLoopbackAddress(fileIP) || isLoopbackAddress(sdk.ConfigString(req.Configuration, "server-ip", "")) {
+			updates["server-ip"] = ""
+		}
+	} else {
+		restored := strings.TrimSpace(sdk.ConfigString(req.Configuration, "server-udp-ports", ""))
+		if restored == "" {
+			restored = strconv.Itoa(localPort)
+		}
+		updates["server-udp-ports"] = restored
+	}
+
+	f.SetMany(updates)
+	if err := f.WriteAtomic(propsPath); err != nil {
+		return sdk.TunnelSyncResult{Handled: false}, err
+	}
+	return sdk.TunnelSyncResult{Handled: true}, nil
 }
 
 func entryPoint() string {
-	return shared.EntryPoint("minecraft-bedrock")
+	return sdk.EntryPoint("minecraft-bedrock")
 }
 
 func currentNetherNet(version string) bool {
@@ -997,7 +1035,7 @@ func udpRanges(value string) ([][2]int, error) {
 }
 
 func prepareRestore(r sdk.RestoreContext) (sdk.ProvisionResult, error) {
-	return shared.PrepareRestore(r, func(r sdk.RestoreContext) (sdk.ProvisionResult, error) {
+	return sdk.PrepareRestore(r, func(r sdk.RestoreContext) (sdk.ProvisionResult, error) {
 		archived, err := readProperties(r.Directory, r.Version)
 		if err != nil {
 			return sdk.ProvisionResult{}, err
