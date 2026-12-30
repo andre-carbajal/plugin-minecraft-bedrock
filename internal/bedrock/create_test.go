@@ -125,15 +125,18 @@ func TestCreationHTMLUsesInjectedThemeAndExercisesDraftLifecycle(t *testing.T) {
 			t.Fatalf("creation UI hardcodes base styling %q", color)
 		}
 	}
-	node, err := exec.LookPath("node")
+	runtimePath, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("Node unavailable: embedded HTML behavior fixture not executed")
+		runtimePath, err = exec.LookPath("bun")
+		if err != nil {
+			t.Skip("Node and Bun unavailable: embedded HTML behavior fixture not executed")
+		}
 	}
 	htmlPath := filepath.Join(t.TempDir(), "create.html")
 	if err := os.WriteFile(htmlPath, CreationHTML, 0644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(node, "create_test.cjs", htmlPath)
+	cmd := exec.Command(runtimePath, "create_test.cjs", htmlPath)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("embedded HTML behavior failed: %v\n%s", err, output)
 	}

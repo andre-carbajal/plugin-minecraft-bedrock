@@ -3,7 +3,6 @@ package bedrock
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -23,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/andre-carbajal/naviserver-plugin-sdk"
@@ -36,14 +36,58 @@ const ID = "minecraft-bedrock"
 const CatalogURL = "https://raw.githubusercontent.com/EndstoneMC/bedrock-server-data/v2/versions.json"
 
 const (
-	maxCatalogBytes    = 1 << 20
-	maxMetadataBytes   = 32 << 10
-	maxArtifactBytes   = 1 << 30
-	maxCatalogVersions = 2048
+	maxCatalogBytes                = 1 << 20
+	maxMetadataBytes               = 32 << 10
+	maxArtifactBytes         int64 = 1 << 30
+	maxExpandedArtifactBytes int64 = 2 << 30
+	maxCatalogVersions             = 2048
+
+	osWindows = "windows"
+	osLinux   = "linux"
+	archAMD64 = "amd64"
+
+	catalogHost          = "raw.githubusercontent.com"
+	serverPropertiesFile = "server.properties"
+	defaultNetherNetUDP  = "19133-19142"
+
+	transportNetherNet = "nethernet"
+	transportRakNet    = "raknet"
+
+	keyTransport           = "transport"
+	keyIncludeSnapshots    = "includeSnapshots"
+	keyServerIP            = "server-ip"
+	keyServerPort          = "server-port"
+	keyServerPortV6        = "server-portv6"
+	keyServerUDPPorts      = "server-udp-ports"
+	keyEnableLANVisibility = "enable-lan-visibility"
+	keyMaxPlayers          = "max-players"
+	keyLevelName           = "level-name"
+	keyServerName          = "server-name"
+
+	errFmtInvalidSetting  = "invalid %s"
+	errInvalidCatalog     = "invalid Bedrock version catalog"
+	errInvalidArtifactURL = "invalid official game artifact URL"
+	errBDSMissing         = "BDS executable missing"
+	errProviderSizeLimit  = "provider response exceeds size limit"
 )
 
 var releaseVersionPattern = regexp.MustCompile(`^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$`)
 var previewVersionPattern = regexp.MustCompile(`^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-preview\.[0-9]{1,3}$`)
+
+var (
+	defaultClientOnce sync.Once
+	defaultHTTPClient *http.Client
+
+	osReleaseOnce             sync.Once
+	cachedDistribution        string
+	cachedDistributionVersion string
+
+	manifestOnce   sync.Once
+	cachedManifest sdk.Manifest
+
+	defaultAdapterOnce sync.Once
+	defaultAdapter     *Adapter
+)
 
 // Adapter permits provider-free tests without exposing artifact URL overrides to users.
 type Adapter struct {
@@ -53,9 +97,29 @@ type Adapter struct {
 	AllowTestHTTP                               bool
 }
 
-func New() *Adapter {
-	a := &Adapter{Client: &http.Client{Timeout: 5 * time.Minute}, MetadataURL: CatalogURL, OS: runtime.GOOS, Arch: runtime.GOARCH}
-	if b, e := os.ReadFile("/etc/os-release"); e == nil {
+func sharedHTTPClient() *http.Client {
+	defaultClientOnce.Do(func() {
+		transport := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+		defaultHTTPClient = &http.Client{Transport: transport}
+	})
+	return defaultHTTPClient
+}
+
+func detectOSRelease() (string, string) {
+	osReleaseOnce.Do(func() {
+		b, err := os.ReadFile("/etc/os-release")
+		if err != nil {
+			return
+		}
 		for l := range strings.SplitSeq(string(b), "\n") {
 			kv := strings.SplitN(l, "=", 2)
 			if len(kv) != 2 {
@@ -63,94 +127,138 @@ func New() *Adapter {
 			}
 			v := strings.Trim(kv[1], `"`)
 			if kv[0] == "ID" {
-				a.Distribution = v
+				cachedDistribution = v
 			}
 			if kv[0] == "VERSION_ID" {
-				a.DistributionVersion = v
+				cachedDistributionVersion = v
 			}
 		}
-	}
-	return a
+	})
+	return cachedDistribution, cachedDistributionVersion
 }
+
+func New() *Adapter {
+	dist, distVersion := detectOSRelease()
+	return &Adapter{
+		Client:              sharedHTTPClient(),
+		MetadataURL:         CatalogURL,
+		OS:                  runtime.GOOS,
+		Arch:                runtime.GOARCH,
+		Distribution:        dist,
+		DistributionVersion: distVersion,
+	}
+}
+
 func numPtr(v float64) *float64 { return &v }
 
 func Manifest() sdk.Manifest {
-	return sdk.Manifest{
-		SchemaVersion: 1, ID: ID, Name: "Minecraft Bedrock", Version: PluginVersion,
-		NaviServerRange: ">=0.0.0", ProtocolMajor: 1, EntryPoint: entryPoint(),
-		Icon:       "assets/" + iconassets.Bedrock,
-		UI:         []sdk.UIContribution{{ID: "create-bedrock", Title: "Minecraft Bedrock", Scope: "create", TypeID: ID, Path: "create.html", Operations: []string{"create.options"}}},
-		Operations: []sdk.OperationDescriptor{{Method: "create.options", Scope: "create", Permission: "admin"}},
-		Platforms: []sdk.Platform{
-			{OS: "linux", Arch: "amd64", Distribution: "ubuntu", MinVersion: "22.04"},
-			{OS: "windows", Arch: "amd64"},
-		},
-		Types: []sdk.ServerType{{
-			ID: ID, Name: "Minecraft Bedrock", Capabilities: sdk.Capabilities{Console: true, Files: true, Backups: true},
-			// NetherNet opens one UDP gameplay port per player slot; this
-			// contiguous allocation deliberately tracks max-players.
-			PortAllocations: []sdk.PortAllocation{
-				{Name: "signaling", Protocol: "tcp", ConfigKey: "server-port", HostConfigKey: "server-ip", When: map[string]any{"transport": "nethernet"}, Primary: true},
-				{Name: "gameplay-0", Protocol: "udp", ConfigKey: "server-udp-ports", CountConfigKey: "max-players", HostConfigKey: "server-ip", When: map[string]any{"transport": "nethernet"}},
-				{Name: "game-ipv4", Protocol: "udp", ConfigKey: "server-port", Host: "0.0.0.0", When: map[string]any{"transport": "raknet"}, Primary: true},
-				{Name: "game-ipv6", Protocol: "udp", ConfigKey: "server-portv6", Host: "::", When: map[string]any{"transport": "raknet"}},
-				{Name: "lan-ipv4", Protocol: "udp", Host: "0.0.0.0", Port: 19132, When: map[string]any{"transport": "raknet", "enable-lan-visibility": true}},
-				{Name: "lan-ipv6", Protocol: "udp", Host: "::", Port: 19133, When: map[string]any{"transport": "raknet", "enable-lan-visibility": true}},
+	manifestOnce.Do(func() {
+		cachedManifest = sdk.Manifest{
+			SchemaVersion: 1, ID: ID, Name: "Minecraft Bedrock", Version: PluginVersion,
+			NaviServerRange: ">=0.0.0", ProtocolMajor: 1, EntryPoint: entryPoint(),
+			Icon:       "assets/" + iconassets.Bedrock,
+			UI:         []sdk.UIContribution{{ID: "create-bedrock", Title: "Minecraft Bedrock", Scope: "create", TypeID: ID, Path: "create.html", Operations: []string{"create.options"}}},
+			Operations: []sdk.OperationDescriptor{{Method: "create.options", Scope: "create", Permission: "admin"}},
+			Platforms: []sdk.Platform{
+				{OS: osLinux, Arch: archAMD64, Distribution: "ubuntu", MinVersion: "22.04"},
+				{OS: osWindows, Arch: archAMD64},
 			},
-			Configuration: sdk.Schema{Type: "object", Properties: map[string]sdk.Schema{
-				"server-name":                     {Type: "string", Title: "Server Name", Default: "Dedicated Server", Description: "Display name shown in the in-game server list (semicolons are not allowed)."},
-				"gamemode":                        {Type: "string", Title: "Game Mode", Default: "survival", Enum: []any{"survival", "creative", "adventure"}, Description: "Default game mode for new players."},
-				"difficulty":                      {Type: "string", Title: "Difficulty", Default: "easy", Enum: []any{"peaceful", "easy", "normal", "hard"}, Description: "World difficulty level."},
-				"level-name":                      {Type: "string", Title: "World Name", Default: "Bedrock level", Description: "World folder name stored inside /worlds."},
-				"default-player-permission-level": {Type: "string", Title: "Default Permission", Default: "member", Enum: []any{"visitor", "member", "operator"}, Description: "Permission level assigned to players when they first join."},
-				"chat-restriction":                {Type: "string", Title: "Chat Restriction", Default: "None", Enum: []any{"None", "Dropped", "Disabled"}, Description: "Restriction applied to in-game player chat."},
-				"max-players":                     {Type: "integer", Title: "Max Players", Default: 10, Minimum: numPtr(1), Maximum: numPtr(1000), Description: "Maximum number of connected players."},
-				"view-distance":                   {Type: "integer", Title: "View Distance", Default: 32, Minimum: numPtr(5), Maximum: numPtr(96), Description: "Maximum allowed view distance in chunks."},
-				"tick-distance":                   {Type: "integer", Title: "Tick Distance", Default: 4, Minimum: numPtr(4), Maximum: numPtr(12), Description: "Chunks around players that are actively ticked (4–12)."},
-				"player-idle-timeout":             {Type: "integer", Title: "Idle Kick Timeout (min)", Default: 30, Minimum: numPtr(0), Maximum: numPtr(1440), Description: "Minutes before kicking idle players (0 disables auto-kick)."},
-				"max-threads":                     {Type: "integer", Title: "Max Threads", Default: 8, Minimum: numPtr(0), Maximum: numPtr(64), Description: "Maximum worker threads the server tries to use (0 for automatic)."},
-				"online-mode":                     {Type: "boolean", Title: "Online Mode", Default: true, Description: "Require players to authenticate with Xbox Live."},
-				"allow-list":                      {Type: "boolean", Title: "Allowlist", Default: false, Description: "Only allow players listed in allowlist.json to join."},
-				"allow-cheats":                    {Type: "boolean", Title: "Allow Cheats", Default: false, Description: "Allow commands and cheats in-game."},
-				"force-gamemode":                  {Type: "boolean", Title: "Force Game Mode", Default: false, Description: "Force players into the configured game mode instead of the world's saved mode."},
-				"texturepack-required":            {Type: "boolean", Title: "Require Resource Packs", Default: false, Description: "Require clients to accept the server's resource packs."},
-				"disable-custom-skins":            {Type: "boolean", Title: "Disable Custom Skins", Default: false, Description: "Disable custom skins outside Marketplace assets."},
-				"transport":                       {Type: "string", Default: "nethernet", Enum: []any{"nethernet", "raknet"}},
-				"server-ip":                       {Type: "string", Default: ""},
-				"server-udp-ports":                {Type: "string", Default: "19133-19142", Description: "Automatically allocated local UDP gameplay range for NetherNet (one port per max-player slot); NAT providers may translate it."},
-				"server-port":                     {Type: "integer", Default: 19132},
-				"server-portv6":                   {Type: "integer", Default: 19133},
-				"enable-lan-visibility":           {Type: "boolean", Default: false},
-				"includeSnapshots":                {Type: "boolean", Default: false},
+			Types: []sdk.ServerType{{
+				ID: ID, Name: "Minecraft Bedrock", Capabilities: sdk.Capabilities{Console: true, Files: true, Backups: true},
+				// NetherNet opens one UDP gameplay port per player slot; this
+				// contiguous allocation deliberately tracks max-players.
+				PortAllocations: []sdk.PortAllocation{
+					{Name: "signaling", Protocol: "tcp", ConfigKey: keyServerPort, HostConfigKey: keyServerIP, When: map[string]any{keyTransport: transportNetherNet}, Primary: true},
+					{Name: "gameplay-0", Protocol: "udp", ConfigKey: keyServerUDPPorts, CountConfigKey: keyMaxPlayers, HostConfigKey: keyServerIP, When: map[string]any{keyTransport: transportNetherNet}},
+					{Name: "game-ipv4", Protocol: "udp", ConfigKey: keyServerPort, Host: "0.0.0.0", When: map[string]any{keyTransport: transportRakNet}, Primary: true},
+					{Name: "game-ipv6", Protocol: "udp", ConfigKey: keyServerPortV6, Host: "::", When: map[string]any{keyTransport: transportRakNet}},
+					{Name: "lan-ipv4", Protocol: "udp", Host: "0.0.0.0", Port: 19132, When: map[string]any{keyTransport: transportRakNet, keyEnableLANVisibility: true}},
+					{Name: "lan-ipv6", Protocol: "udp", Host: "::", Port: 19133, When: map[string]any{keyTransport: transportRakNet, keyEnableLANVisibility: true}},
+				},
+				Configuration: sdk.Schema{Type: "object", Properties: map[string]sdk.Schema{
+					keyServerName:                     {Type: "string", Title: "Server Name", Default: "Dedicated Server", Description: "Display name shown in the in-game server list (semicolons are not allowed)."},
+					"gamemode":                        {Type: "string", Title: "Game Mode", Default: "survival", Enum: []any{"survival", "creative", "adventure"}, Description: "Default game mode for new players."},
+					"difficulty":                      {Type: "string", Title: "Difficulty", Default: "easy", Enum: []any{"peaceful", "easy", "normal", "hard"}, Description: "World difficulty level."},
+					keyLevelName:                      {Type: "string", Title: "World Name", Default: "Bedrock level", Description: "World folder name stored inside /worlds."},
+					"default-player-permission-level": {Type: "string", Title: "Default Permission", Default: "member", Enum: []any{"visitor", "member", "operator"}, Description: "Permission level assigned to players when they first join."},
+					"chat-restriction":                {Type: "string", Title: "Chat Restriction", Default: "None", Enum: []any{"None", "Dropped", "Disabled"}, Description: "Restriction applied to in-game player chat."},
+					keyMaxPlayers:                     {Type: "integer", Title: "Max Players", Default: 10, Minimum: numPtr(1), Maximum: numPtr(1000), Description: "Maximum number of connected players."},
+					"view-distance":                   {Type: "integer", Title: "View Distance", Default: 32, Minimum: numPtr(5), Maximum: numPtr(96), Description: "Maximum allowed view distance in chunks."},
+					"tick-distance":                   {Type: "integer", Title: "Tick Distance", Default: 4, Minimum: numPtr(4), Maximum: numPtr(12), Description: "Chunks around players that are actively ticked (4–12)."},
+					"player-idle-timeout":             {Type: "integer", Title: "Idle Kick Timeout (min)", Default: 30, Minimum: numPtr(0), Maximum: numPtr(1440), Description: "Minutes before kicking idle players (0 disables auto-kick)."},
+					"max-threads":                     {Type: "integer", Title: "Max Threads", Default: 8, Minimum: numPtr(0), Maximum: numPtr(64), Description: "Maximum worker threads the server tries to use (0 for automatic)."},
+					"online-mode":                     {Type: "boolean", Title: "Online Mode", Default: true, Description: "Require players to authenticate with Xbox Live."},
+					"allow-list":                      {Type: "boolean", Title: "Allowlist", Default: false, Description: "Only allow players listed in allowlist.json to join."},
+					"allow-cheats":                    {Type: "boolean", Title: "Allow Cheats", Default: false, Description: "Allow commands and cheats in-game."},
+					"force-gamemode":                  {Type: "boolean", Title: "Force Game Mode", Default: false, Description: "Force players into the configured game mode instead of the world's saved mode."},
+					"texturepack-required":            {Type: "boolean", Title: "Require Resource Packs", Default: false, Description: "Require clients to accept the server's resource packs."},
+					"disable-custom-skins":            {Type: "boolean", Title: "Disable Custom Skins", Default: false, Description: "Disable custom skins outside Marketplace assets."},
+					keyTransport:                      {Type: "string", Default: transportNetherNet, Enum: []any{transportNetherNet, transportRakNet}},
+					keyServerIP:                       {Type: "string", Default: ""},
+					keyServerUDPPorts:                 {Type: "string", Default: defaultNetherNetUDP, Description: "Automatically allocated local UDP gameplay range for NetherNet (one port per max-player slot); NAT providers may translate it."},
+					keyServerPort:                     {Type: "integer", Default: 19132},
+					keyServerPortV6:                   {Type: "integer", Default: 19133},
+					keyEnableLANVisibility:            {Type: "boolean", Default: false},
+					keyIncludeSnapshots:               {Type: "boolean", Default: false},
+				}},
 			}},
-		}},
-	}
+		}
+	})
+	return cachedManifest
 }
+
 func requirements() []sdk.ConsentRequirement {
 	return []sdk.ConsentRequirement{{ID: "minecraft-eula", Title: "Minecraft EULA", URL: "https://www.minecraft.net/en-us/eula", Version: "current"}, {ID: "minecraft-privacy", Title: "Minecraft Privacy Policy", URL: "https://privacy.microsoft.com/privacystatement", Version: "current"}}
 }
+
 func accepted(c sdk.ServerContext) bool {
 	return sdk.HasAllConsents(c.Consent, requirements())
 }
+
+func parseUbuntuVersion(raw string) (int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(raw), ".")
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	nums := make([]int, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return 0, 0, false
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return 0, 0, false
+		}
+		nums[i] = n
+	}
+	return nums[0], nums[1], true
+}
+
 func (a *Adapter) host() error {
-	if a.Arch != "amd64" {
+	if a.Arch != archAMD64 {
 		return &sdk.RPCError{Code: sdk.RPCCodeUnsupportedHost, Message: "BDS requires an x86_64 host"}
 	}
-	if a.OS == "windows" {
+	if a.OS == osWindows {
 		return nil
 	}
-	if a.OS != "linux" || a.Distribution != "ubuntu" {
+	if a.OS != osLinux || a.Distribution != "ubuntu" {
 		return &sdk.RPCError{Code: sdk.RPCCodeUnsupportedHost, Message: "BDS requires Windows or Ubuntu 22.04+; this host is unsupported"}
 	}
-	v, err := strconv.ParseFloat(a.DistributionVersion, 64)
-	if err != nil || v < 22.04 {
+	major, minor, ok := parseUbuntuVersion(a.DistributionVersion)
+	if !ok || major < 22 || (major == 22 && minor < 4) {
 		return &sdk.RPCError{Code: sdk.RPCCodeUnsupportedHost, Message: "BDS requires Ubuntu 22.04 or newer"}
 	}
 	return nil
 }
+
 func configuration(c sdk.ServerContext) (map[string]any, error) {
-	out := map[string]any{}
-	for k, s := range Manifest().Types[0].Configuration.Properties {
+	return validateConfiguration(c, false)
+}
+
+func validateConfiguration(c sdk.ServerContext, allowEmptyUDPPorts bool) (map[string]any, error) {
+	props := Manifest().Types[0].Configuration.Properties
+	out := make(map[string]any, len(props))
+	for k, s := range props {
 		out[k] = s.Default
 	}
 	for k, v := range c.Configuration {
@@ -160,70 +268,95 @@ func configuration(c sdk.ServerContext) (map[string]any, error) {
 		out[k] = v
 	}
 	if c.Port != 0 {
-		if _, ok := c.Configuration["server-port"]; !ok {
-			out["server-port"] = c.Port
+		if _, ok := c.Configuration[keyServerPort]; !ok {
+			out[keyServerPort] = c.Port
 		}
 	}
-	for k, s := range Manifest().Types[0].Configuration.Properties {
-		v := out[k]
-		switch s.Type {
-		case "integer":
-			n, ok := v.(int)
-			if !ok {
-				f, yes := v.(float64)
-				if !yes || f != float64(int(f)) {
-					return nil, fmt.Errorf("%s must be integer", k)
-				}
-				n = int(f)
-			}
-			if s.Minimum != nil && float64(n) < *s.Minimum {
-				return nil, fmt.Errorf("invalid %s", k)
-			}
-			if s.Maximum != nil && float64(n) > *s.Maximum {
-				return nil, fmt.Errorf("invalid %s", k)
-			}
-			if s.Minimum == nil && (n < 1 || (strings.HasPrefix(k, "server-port") && n > 65535)) {
-				return nil, fmt.Errorf("invalid %s", k)
-			}
-			out[k] = n
-		case "boolean":
-			if _, ok := v.(bool); !ok {
-				return nil, fmt.Errorf("%s must be boolean", k)
-			}
-		case "string":
-			str, ok := v.(string)
-			if !ok || strings.ContainsAny(str, "\r\n") {
-				return nil, fmt.Errorf("invalid %s", k)
-			}
-			if len(s.Enum) > 0 {
-				valid := false
-				for _, e := range s.Enum {
-					if str == e {
-						valid = true
-					}
-				}
-				if !valid {
-					return nil, fmt.Errorf("invalid %s", k)
-				}
-			}
-		}
-	}
-	level := out["level-name"].(string)
-	if level == "" || level == "." || level == ".." || strings.ContainsAny(level, "/\\\x00") {
-		return nil, errors.New("level-name must be a single directory name")
-	}
-	if strings.Contains(out["server-name"].(string), ";") {
-		return nil, errors.New("server-name cannot contain semicolon")
-	}
-	if ip := out["server-ip"].(string); ip != "" && net.ParseIP(ip) == nil {
-		return nil, errors.New("server-ip must be an IPv4 or IPv6 literal")
-	}
-	if out["transport"] == "nethernet" {
-		if _, err := udpRanges(out["server-udp-ports"].(string)); err != nil {
+	for k, s := range props {
+		validated, err := validateConfigField(k, s, out[k])
+		if err != nil {
 			return nil, err
 		}
+		out[k] = validated
+	}
+	if err := validateBedrockSettings(out, allowEmptyUDPPorts); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+func validateConfigField(key string, spec sdk.Schema, val any) (any, error) {
+	switch spec.Type {
+	case "integer":
+		return validateIntegerField(key, spec, val)
+	case "boolean":
+		if _, ok := val.(bool); !ok {
+			return nil, fmt.Errorf("%s must be boolean", key)
+		}
+		return val, nil
+	case "string":
+		if err := validateStringField(key, spec, val); err != nil {
+			return nil, err
+		}
+		return val, nil
+	default:
+		return val, nil
+	}
+}
+
+func validateIntegerField(key string, spec sdk.Schema, val any) (int, error) {
+	n, ok := val.(int)
+	if !ok {
+		f, yes := val.(float64)
+		if !yes || f != float64(int(f)) {
+			return 0, fmt.Errorf("%s must be integer", key)
+		}
+		n = int(f)
+	}
+	if spec.Minimum != nil && float64(n) < *spec.Minimum {
+		return 0, fmt.Errorf(errFmtInvalidSetting, key)
+	}
+	if spec.Maximum != nil && float64(n) > *spec.Maximum {
+		return 0, fmt.Errorf(errFmtInvalidSetting, key)
+	}
+	if spec.Minimum == nil && (n < 1 || (strings.HasPrefix(key, keyServerPort) && n > 65535)) {
+		return 0, fmt.Errorf(errFmtInvalidSetting, key)
+	}
+	return n, nil
+}
+
+func validateStringField(key string, spec sdk.Schema, val any) error {
+	str, ok := val.(string)
+	if !ok || strings.ContainsAny(str, "\r\n") {
+		return fmt.Errorf(errFmtInvalidSetting, key)
+	}
+	if len(spec.Enum) > 0 && !slices.Contains(spec.Enum, any(str)) {
+		return fmt.Errorf(errFmtInvalidSetting, key)
+	}
+	return nil
+}
+
+func validateBedrockSettings(out map[string]any, allowEmptyUDPPorts bool) error {
+	level := out[keyLevelName].(string)
+	if level == "" || level == "." || level == ".." || strings.ContainsAny(level, "/\\\x00") {
+		return errors.New("level-name must be a single directory name")
+	}
+	if strings.Contains(out[keyServerName].(string), ";") {
+		return errors.New("server-name cannot contain semicolon")
+	}
+	if ip := out[keyServerIP].(string); ip != "" && net.ParseIP(ip) == nil {
+		return errors.New("server-ip must be an IPv4 or IPv6 literal")
+	}
+	if out[keyTransport] == transportNetherNet {
+		rawPorts := out[keyServerUDPPorts].(string)
+		if allowEmptyUDPPorts && strings.TrimSpace(rawPorts) == "" {
+			return nil
+		}
+		if _, err := udpRanges(rawPorts); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func reportProgress(ctx context.Context, c sdk.ServerContext, percent float64, message string) {
@@ -231,10 +364,10 @@ func reportProgress(ctx context.Context, c sdk.ServerContext, percent float64, m
 }
 
 func endpoints(conf map[string]any) []sdk.Endpoint {
-	if conf["transport"] == "nethernet" {
-		host := conf["server-ip"].(string)
-		out := []sdk.Endpoint{{Name: "signaling", Protocol: "tcp", Host: host, Port: conf["server-port"].(int)}}
-		ranges, _ := udpRanges(conf["server-udp-ports"].(string))
+	if conf[keyTransport] == transportNetherNet {
+		host := conf[keyServerIP].(string)
+		out := []sdk.Endpoint{{Name: "signaling", Protocol: "tcp", Host: host, Port: conf[keyServerPort].(int)}}
+		ranges, _ := udpRanges(conf[keyServerUDPPorts].(string))
 		for i, r := range ranges {
 			end := r[1]
 			if end == r[0] {
@@ -242,12 +375,11 @@ func endpoints(conf map[string]any) []sdk.Endpoint {
 			}
 			out = append(out, sdk.Endpoint{Name: fmt.Sprintf("gameplay-%d", i), Protocol: "udp", Host: host, Port: r[0], PortEnd: end})
 		}
-
 		return out
 	}
-	a, b := conf["server-port"].(int), conf["server-portv6"].(int)
+	a, b := conf[keyServerPort].(int), conf[keyServerPortV6].(int)
 	out := []sdk.Endpoint{{Name: "game-ipv4", Protocol: "udp", Host: "0.0.0.0", Port: a}, {Name: "game-ipv6", Protocol: "udp", Host: "::", Port: b}}
-	if conf["enable-lan-visibility"] == true {
+	if conf[keyEnableLANVisibility] == true {
 		if a != 19132 {
 			out = append(out, sdk.Endpoint{Name: "lan-ipv4", Protocol: "udp", Host: "0.0.0.0", Port: 19132})
 		}
@@ -257,86 +389,30 @@ func endpoints(conf map[string]any) []sdk.Endpoint {
 	}
 	return out
 }
+
 func executable(goos string) string {
-	if goos == "windows" {
+	if goos == osWindows {
 		return "bedrock_server.exe"
 	}
 	return "bedrock_server"
 }
+
 func Handle(ctx context.Context, m string, p json.RawMessage) (any, error) {
-	return New().Handle(ctx, m, p)
+	defaultAdapterOnce.Do(func() {
+		defaultAdapter = New()
+	})
+	return defaultAdapter.Handle(ctx, m, p)
 }
+
 func (a *Adapter) Handle(ctx context.Context, m string, p json.RawMessage) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if m == "create.options" {
-		var request struct {
-			TypeID string `json:"typeId"`
-			Params struct {
-				IncludeSnapshots bool `json:"includeSnapshots"`
-			} `json:"params"`
-		}
-		if err := json.Unmarshal(p, &request); err != nil {
-			return nil, err
-		}
-		if request.TypeID != ID {
-			return nil, errors.New("invalid creation type")
-		}
-		catalog, err := a.catalog(ctx)
-		if err != nil {
-			return nil, err
-		}
-		versions := append([]string(nil), catalog.Release.Versions...)
-		if request.Params.IncludeSnapshots {
-			versions = append(versions, catalog.Preview.Versions...)
-		}
-		return map[string]any{"versions": versions}, nil
+		return a.handleCreateOptions(ctx, p)
 	}
-	switch m {
-	case sdk.MethodTunnelDescribe:
-		var c sdk.ServerContext
-		if err := json.Unmarshal(p, &c); err != nil {
-			return nil, err
-		}
-		transport := strings.ToLower(strings.TrimSpace(sdk.ConfigString(c.Configuration, "transport", "nethernet")))
-		proto := "both"
-		playitType := "nethernet-with-signaling"
-		if transport == "raknet" {
-			proto = "udp"
-			playitType = "minecraft-bedrock"
-		}
-		localPort := c.Port
-		if localPort <= 0 {
-			localPort = sdk.ConfigInt(c.Configuration, "server-port", 19132)
-		}
-		return sdk.TunnelDescriptor{
-			Supported:     false,
-			Protocol:      proto,
-			LocalIP:       sdk.ConfigString(c.Configuration, "server-ip", ""),
-			LocalPort:     localPort,
-			ProviderHints: map[string]string{"playit.tunnelType": playitType},
-		}, nil
-	case sdk.MethodTunnelSync:
-		var req sdk.TunnelSyncRequest
-		if err := json.Unmarshal(p, &req); err != nil {
-			return nil, err
-		}
-		return syncNetherNetTunnel(req)
-	case "restore.prepare":
-		var restore sdk.RestoreContext
-		if err := json.Unmarshal(p, &restore); err != nil {
-			return nil, err
-		}
-		return prepareRestore(restore)
-	case "handshake":
-		return Manifest(), nil
-	case "reconcile":
-		return map[string]bool{"ack": true}, nil
-	case "consent.requirements":
-		return requirements(), nil
-	case "metrics":
-		return sdk.Metrics{}, nil
+	if res, handled, err := handleStatelessMethod(m, p); handled {
+		return res, err
 	}
 	var c sdk.ServerContext
 	if err := json.Unmarshal(p, &c); err != nil {
@@ -346,47 +422,105 @@ func (a *Adapter) Handle(ctx context.Context, m string, p json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
+	return a.handleServerMethod(ctx, m, c, conf)
+}
+
+func (a *Adapter) handleCreateOptions(ctx context.Context, p json.RawMessage) (any, error) {
+	var request struct {
+		TypeID string `json:"typeId"`
+		Params struct {
+			IncludeSnapshots bool `json:"includeSnapshots"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(p, &request); err != nil {
+		return nil, err
+	}
+	if request.TypeID != ID {
+		return nil, errors.New("invalid creation type")
+	}
+	catalog, err := a.catalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	versions := append([]string(nil), catalog.Release.Versions...)
+	if request.Params.IncludeSnapshots {
+		versions = append(versions, catalog.Preview.Versions...)
+	}
+	return map[string]any{"versions": versions}, nil
+}
+
+func handleStatelessMethod(m string, p json.RawMessage) (any, bool, error) {
+	switch m {
+	case sdk.MethodTunnelDescribe:
+		res, err := handleTunnelDescribe(p)
+		return res, true, err
+	case sdk.MethodTunnelSync:
+		var req sdk.TunnelSyncRequest
+		if err := json.Unmarshal(p, &req); err != nil {
+			return nil, true, err
+		}
+		res, err := syncNetherNetTunnel(req)
+		return res, true, err
+	case "restore.prepare":
+		var restore sdk.RestoreContext
+		if err := json.Unmarshal(p, &restore); err != nil {
+			return nil, true, err
+		}
+		res, err := prepareRestore(restore)
+		return res, true, err
+	case "handshake":
+		return Manifest(), true, nil
+	case "reconcile":
+		return map[string]bool{"ack": true}, true, nil
+	case "consent.requirements":
+		return requirements(), true, nil
+	case "metrics":
+		return sdk.Metrics{}, true, nil
+	default:
+		return nil, false, nil
+	}
+}
+
+func handleTunnelDescribe(p json.RawMessage) (sdk.TunnelDescriptor, error) {
+	var c sdk.ServerContext
+	if err := json.Unmarshal(p, &c); err != nil {
+		return sdk.TunnelDescriptor{}, err
+	}
+	transport := strings.ToLower(strings.TrimSpace(sdk.ConfigString(c.Configuration, keyTransport, transportNetherNet)))
+	proto := "both"
+	playitType := "nethernet-with-signaling"
+	if transport == transportRakNet {
+		proto = "udp"
+		playitType = ID
+	}
+	localPort := c.Port
+	if localPort <= 0 {
+		localPort = sdk.ConfigInt(c.Configuration, keyServerPort, 19132)
+	}
+	return sdk.TunnelDescriptor{
+		Supported:     false,
+		Protocol:      proto,
+		LocalIP:       sdk.ConfigString(c.Configuration, keyServerIP, ""),
+		LocalPort:     localPort,
+		ProviderHints: map[string]string{"playit.tunnelType": playitType},
+	}, nil
+}
+
+func (a *Adapter) handleServerMethod(ctx context.Context, m string, c sdk.ServerContext, conf map[string]any) (any, error) {
 	switch m {
 	case "configuration.validate":
 		return conf, nil
 	case "configuration.apply":
-		if err := applyProperties(c.Directory, conf); err != nil {
+		if err := applyProperties(c.Directory, conf, true); err != nil {
 			return nil, err
 		}
 		return conf, nil
 	case "backup.policy":
-		return sdk.BackupPolicy{Includes: []string{"worlds", "server.properties", "allowlist.json", "permissions.json", "behavior_packs", "resource_packs"}}, nil
+		return sdk.BackupPolicy{Includes: []string{"worlds", serverPropertiesFile, "allowlist.json", "permissions.json", "behavior_packs", "resource_packs"}}, nil
 	case "execution.plan":
-		if err := a.host(); err != nil {
-			return nil, err
-		}
-		path := filepath.Join(c.Directory, executable(a.OS))
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
-			return nil, errors.New("BDS executable missing")
-		}
-		env := map[string]string{}
-		if a.OS == "linux" {
-			env["LD_LIBRARY_PATH"] = c.Directory
-		}
-		return sdk.ExecutionPlan{Executable: path, Directory: c.Directory, Env: env, Endpoints: endpoints(conf), Stop: sdk.StopPlan{Command: "stop", TimeoutSeconds: 30}, ReadyPattern: "Server started"}, nil
+		return a.handleExecutionPlan(c, conf)
 	case "provision.import":
-		reportProgress(ctx, c, 10, "Validating existing installation")
-		if err := a.host(); err != nil {
-			return nil, err
-		}
-		if info, err := os.Stat(filepath.Join(c.Directory, executable(a.OS))); err != nil || info.IsDir() {
-			return nil, errors.New("BDS executable missing")
-		}
-		if _, err := os.Stat(filepath.Join(c.Directory, "server.properties")); err != nil {
-			return nil, err
-		}
-		imported, err := readProperties(c.Directory, c.Version)
-		if err != nil {
-			return nil, err
-		}
-		reportProgress(ctx, c, 100, "Import complete")
-		return sdk.ProvisionResult{Version: c.Version, Configuration: imported}, nil
+		return a.handleImport(ctx, c)
 	case "provision.install", "provision.update":
 		if !accepted(c) {
 			return nil, errors.New("Minecraft EULA and privacy consent required before any download")
@@ -403,6 +537,48 @@ func (a *Adapter) Handle(ctx context.Context, m string, p json.RawMessage) (any,
 	default:
 		return nil, fmt.Errorf("unsupported method %q", m)
 	}
+}
+
+func (a *Adapter) handleExecutionPlan(c sdk.ServerContext, conf map[string]any) (sdk.ExecutionPlan, error) {
+	if err := a.host(); err != nil {
+		return sdk.ExecutionPlan{}, err
+	}
+	binPath := filepath.Join(c.Directory, executable(a.OS))
+	info, err := os.Stat(binPath)
+	if err != nil || info.IsDir() {
+		return sdk.ExecutionPlan{}, errors.New(errBDSMissing)
+	}
+	env := map[string]string{}
+	if a.OS == osLinux {
+		env["LD_LIBRARY_PATH"] = c.Directory
+	}
+	return sdk.ExecutionPlan{
+		Executable:   binPath,
+		Directory:    c.Directory,
+		Env:          env,
+		Endpoints:    endpoints(conf),
+		Stop:         sdk.StopPlan{Command: "stop", TimeoutSeconds: 30},
+		ReadyPattern: "Server started",
+	}, nil
+}
+
+func (a *Adapter) handleImport(ctx context.Context, c sdk.ServerContext) (sdk.ProvisionResult, error) {
+	reportProgress(ctx, c, 10, "Validating existing installation")
+	if err := a.host(); err != nil {
+		return sdk.ProvisionResult{}, err
+	}
+	if info, err := os.Stat(filepath.Join(c.Directory, executable(a.OS))); err != nil || info.IsDir() {
+		return sdk.ProvisionResult{}, errors.New(errBDSMissing)
+	}
+	if _, err := os.Stat(filepath.Join(c.Directory, serverPropertiesFile)); err != nil {
+		return sdk.ProvisionResult{}, err
+	}
+	imported, err := readProperties(c.Directory, c.Version)
+	if err != nil {
+		return sdk.ProvisionResult{}, err
+	}
+	reportProgress(ctx, c, 100, "Import complete")
+	return sdk.ProvisionResult{Version: c.Version, Configuration: imported}, nil
 }
 
 type versionCatalog struct {
@@ -438,29 +614,29 @@ func validVersionID(version string, preview bool) bool {
 
 func validateVersionChannel(channel versionChannel, preview bool) error {
 	if len(channel.Versions) == 0 || len(channel.Versions) > maxCatalogVersions || !validVersionID(channel.Latest, preview) {
-		return errors.New("invalid Bedrock version catalog")
+		return errors.New(errInvalidCatalog)
 	}
 	seen := make(map[string]struct{}, len(channel.Versions))
 	latestFound := false
 	for _, version := range channel.Versions {
 		if len(version) > 64 || !validVersionID(version, preview) {
-			return errors.New("invalid Bedrock version catalog")
+			return errors.New(errInvalidCatalog)
 		}
 		if _, exists := seen[version]; exists {
-			return errors.New("invalid Bedrock version catalog")
+			return errors.New(errInvalidCatalog)
 		}
 		seen[version] = struct{}{}
 		latestFound = latestFound || version == channel.Latest
 	}
 	if !latestFound {
-		return errors.New("invalid Bedrock version catalog")
+		return errors.New(errInvalidCatalog)
 	}
 	return nil
 }
 
 func (a *Adapter) catalog(ctx context.Context) (versionCatalog, error) {
 	var catalog versionCatalog
-	data, err := a.get(ctx, a.MetadataURL, maxCatalogBytes, "raw.githubusercontent.com")
+	data, err := a.get(ctx, a.MetadataURL, maxCatalogBytes, catalogHost)
 	if err != nil {
 		return catalog, err
 	}
@@ -477,7 +653,7 @@ func (a *Adapter) catalog(ctx context.Context) (versionCatalog, error) {
 	}
 	for _, preview := range catalog.Preview.Versions {
 		if slices.Contains(catalog.Release.Versions, preview) {
-			return catalog, errors.New("invalid Bedrock version catalog")
+			return catalog, errors.New(errInvalidCatalog)
 		}
 	}
 	return catalog, nil
@@ -494,20 +670,20 @@ func (a *Adapter) metadataURL(channel, version string) (string, error) {
 	return base.String(), nil
 }
 
-func officialArtifactURL(raw string, osName string, preview bool) error {
+func officialArtifactURL(raw, osName string, preview bool) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" && u.Port() != "443" || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || path.Clean(u.Path) != u.Path {
-		return errors.New("invalid official game artifact URL")
+		return errors.New(errInvalidArtifactURL)
 	}
 	if u.Hostname() != "www.minecraft.net" && u.Hostname() != "minecraft.net" {
 		return errors.New("unexpected game artifact provider")
 	}
 	name := path.Base(u.Path)
 	if path.Dir(path.Dir(u.Path)) != "/bedrockdedicatedserver" || !strings.HasPrefix(name, "bedrock-server-") || !strings.HasSuffix(name, ".zip") || strings.ContainsAny(name, "\\\x00") || len(name) > 128 {
-		return errors.New("invalid official game artifact URL")
+		return errors.New(errInvalidArtifactURL)
 	}
 	wantDirectory := "bin-linux"
-	if osName == "windows" {
+	if osName == osWindows {
 		wantDirectory = "bin-win"
 	}
 	if preview {
@@ -515,7 +691,7 @@ func officialArtifactURL(raw string, osName string, preview bool) error {
 	}
 	dir := path.Base(path.Dir(u.Path))
 	if dir != wantDirectory {
-		return errors.New("invalid official game artifact URL")
+		return errors.New(errInvalidArtifactURL)
 	}
 	return nil
 }
@@ -524,7 +700,7 @@ func artifactHosts() []string {
 	return []string{"www.minecraft.net", "minecraft.net", "minecraft.azureedge.net"}
 }
 
-func (a *Adapter) get(ctx context.Context, rawURL string, maxBytes int64, allowedHosts ...string) ([]byte, error) {
+func (a *Adapter) openStream(ctx context.Context, rawURL string, maxBytes int64, allowedHosts ...string) (*http.Response, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.User != nil {
 		return nil, errors.New("invalid provider URL")
@@ -537,11 +713,11 @@ func (a *Adapter) get(ctx context.Context, rawURL string, maxBytes int64, allowe
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 NaviServer-Bedrock/"+PluginVersion)
-	client := a.Client
-	if client == nil {
-		client = http.DefaultClient
+	baseClient := a.Client
+	if baseClient == nil {
+		baseClient = sharedHTTPClient()
 	}
-	clientCopy := *client
+	clientCopy := *baseClient
 	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if !a.allowedURL(req.URL, allowedHosts) {
 			return errors.New("unexpected provider redirect")
@@ -555,21 +731,73 @@ func (a *Adapter) get(ctx context.Context, rawURL string, maxBytes int64, allowe
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
+		_ = res.Body.Close()
 		return nil, fmt.Errorf("provider HTTP %d", res.StatusCode)
 	}
 	if res.ContentLength > maxBytes {
-		return nil, errors.New("provider response exceeds size limit")
+		_ = res.Body.Close()
+		return nil, errors.New(errProviderSizeLimit)
 	}
+	return res, nil
+}
+
+func (a *Adapter) get(ctx context.Context, rawURL string, maxBytes int64, allowedHosts ...string) ([]byte, error) {
+	res, err := a.openStream(ctx, rawURL, maxBytes, allowedHosts...)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, errors.New("provider response exceeds size limit")
+		return nil, errors.New(errProviderSizeLimit)
 	}
 	return data, nil
+}
+
+func (a *Adapter) downloadVerifiedArchive(ctx context.Context, rawURL, checksum, parentDir string) (string, error) {
+	res, err := a.openStream(ctx, rawURL, maxArtifactBytes, artifactHosts()...)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+
+	if err := os.MkdirAll(parentDir, 0700); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(parentDir, ".bds-archive-*.zip")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(tmp, hasher), io.LimitReader(res.Body, maxArtifactBytes+1))
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if written > maxArtifactBytes {
+		return "", errors.New(errProviderSizeLimit)
+	}
+	digest := hex.EncodeToString(hasher.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(digest), []byte(checksum)) != 1 {
+		return "", errors.New("Bedrock artifact SHA-256 mismatch")
+	}
+	cleanup = false
+	return tmpPath, nil
 }
 
 func (a *Adapter) allowedURL(u *url.URL, allowedHosts []string) bool {
@@ -579,12 +807,7 @@ func (a *Adapter) allowedURL(u *url.URL, allowedHosts []string) bool {
 	if u.Scheme != "https" || u.User != nil || u.Port() != "" && u.Port() != "443" {
 		return false
 	}
-	for _, host := range allowedHosts {
-		if u.Hostname() == host {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(allowedHosts, u.Hostname())
 }
 
 func isLoopbackHTTP(raw string) bool {
@@ -614,15 +837,14 @@ func (a *Adapter) artifact(ctx context.Context, requested string, includeSnapsho
 	if preview {
 		versions = catalog.Preview.Versions
 	}
-	found := slices.Contains(versions, version)
-	if !found {
+	if !slices.Contains(versions, version) {
 		return "", "", "", errors.New("requested Bedrock version is unavailable")
 	}
 	metaURL, err := a.metadataURL(channel, version)
 	if err != nil {
 		return "", "", "", err
 	}
-	data, err := a.get(ctx, metaURL, maxMetadataBytes, "raw.githubusercontent.com")
+	data, err := a.get(ctx, metaURL, maxMetadataBytes, catalogHost)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -633,13 +855,9 @@ func (a *Adapter) artifact(ctx context.Context, requested string, includeSnapsho
 	if metadata.Version != version {
 		return "", "", "", errors.New("Bedrock metadata version mismatch")
 	}
-	var artifactURL, checksum string
-	if a.OS == "windows" {
-		artifactURL, checksum = metadata.Binary.Windows.URL, metadata.Binary.Windows.SHA256
-	} else if a.OS == "linux" {
-		artifactURL, checksum = metadata.Binary.Linux.URL, metadata.Binary.Linux.SHA256
-	} else {
-		return "", "", "", errors.New("unsupported Bedrock artifact operating system")
+	artifactURL, checksum, err := a.selectArtifactForOS(metadata)
+	if err != nil {
+		return "", "", "", err
 	}
 	if !(a.AllowTestHTTP && isLoopbackHTTP(artifactURL)) {
 		if err = officialArtifactURL(artifactURL, a.OS, preview); err != nil {
@@ -656,6 +874,17 @@ func (a *Adapter) artifact(ctx context.Context, requested string, includeSnapsho
 	return version, artifactURL, checksum, nil
 }
 
+func (a *Adapter) selectArtifactForOS(metadata versionMetadata) (string, string, error) {
+	switch a.OS {
+	case osWindows:
+		return metadata.Binary.Windows.URL, metadata.Binary.Windows.SHA256, nil
+	case osLinux:
+		return metadata.Binary.Linux.URL, metadata.Binary.Linux.SHA256, nil
+	default:
+		return "", "", errors.New("unsupported Bedrock artifact operating system")
+	}
+}
+
 func (a *Adapter) install(ctx context.Context, c sdk.ServerContext, update bool, conf map[string]any) (string, error) {
 	progress := func(percent float64, message string) {
 		if update {
@@ -664,136 +893,175 @@ func (a *Adapter) install(ctx context.Context, c sdk.ServerContext, update bool,
 		reportProgress(ctx, c, percent, message)
 	}
 	progress(5, "Loading Bedrock version catalog")
-	includeSnapshots, _ := conf["includeSnapshots"].(bool)
+	includeSnapshots, _ := conf[keyIncludeSnapshots].(bool)
 	version, artifact, checksum, err := a.artifact(ctx, c.Version, includeSnapshots)
 	if err != nil {
 		return "", err
 	}
 	progress(15, "Selecting compatible game artifact")
-	archive, err := a.get(ctx, artifact, maxArtifactBytes, artifactHosts()...)
-	if err != nil {
-		return "", err
-	}
-	digest := sha256.Sum256(archive)
-	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(digest[:])), []byte(checksum)) != 1 {
-		return "", errors.New("Bedrock artifact SHA-256 mismatch")
-	}
-	progress(40, "Downloading game artifact")
-	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
-	if err != nil {
-		return "", err
-	}
 	parent := filepath.Dir(c.Directory)
-	if err = os.MkdirAll(parent, 0700); err != nil {
+	archivePath, err := a.downloadVerifiedArchive(ctx, artifact, checksum, parent)
+	if err != nil {
 		return "", err
 	}
+	defer os.Remove(archivePath)
+	progress(40, "Downloading game artifact")
+
 	stage, err := os.MkdirTemp(parent, ".bds-stage-")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(stage)
-	var expanded int64
-	step := max(1, len(zr.File)/20)
-	for i, f := range zr.File {
-		if err = ctx.Err(); err != nil {
-			return "", err
-		}
-		name := filepath.FromSlash(f.Name)
-		clean := filepath.Clean(name)
-		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || strings.Contains(name, "\\") || f.Mode()&os.ModeSymlink != 0 {
-			return "", errors.New("unsafe game archive entry")
-		}
-		expanded += int64(f.UncompressedSize64)
-		if expanded > 2<<30 {
-			return "", errors.New("game archive exceeds expanded size limit")
-		}
-		target := filepath.Join(stage, clean)
-		if f.FileInfo().IsDir() {
-			if err = os.MkdirAll(target, 0700); err != nil {
-				return "", err
-			}
-			continue
-		}
-		if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-			return "", err
-		}
-		rc, e := f.Open()
-		if e != nil {
-			return "", e
-		}
-		out, e := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if e != nil {
-			rc.Close()
-			return "", e
-		}
-		_, e = io.Copy(out, rc)
-		rc.Close()
-		out.Close()
-		if e != nil {
-			return "", e
-		}
-		if i%step == 0 || i == len(zr.File)-1 {
-			progress(40+35*float64(i+1)/float64(len(zr.File)), "Extracting game files")
-		}
+
+	if err = extractBDSArchive(ctx, archivePath, stage, progress); err != nil {
+		return "", err
 	}
 	binary := filepath.Join(stage, executable(a.OS))
 	if info, e := os.Stat(binary); e != nil || info.IsDir() {
 		return "", errors.New("game archive missing executable")
 	}
-	if a.OS == "linux" {
+	if a.OS == osLinux {
 		if err = os.Chmod(binary, 0700); err != nil {
 			return "", err
 		}
 	}
+	if err = a.publishInstall(ctx, c, parent, stage, update, conf, progress); err != nil {
+		return "", err
+	}
+	return version, nil
+}
+
+func extractBDSArchive(ctx context.Context, archivePath, stage string, progress func(float64, string)) error {
+	zr, err := zip.OpenReader(archivePath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	var expanded int64
+	step := max(1, len(zr.File)/20)
+	for i, f := range zr.File {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = extractZipEntry(f, stage, &expanded); err != nil {
+			return err
+		}
+		if i%step == 0 || i == len(zr.File)-1 {
+			progress(40+35*float64(i+1)/float64(len(zr.File)), "Extracting game files")
+		}
+	}
+	return nil
+}
+
+func extractZipEntry(f *zip.File, stage string, expanded *int64) error {
+	name := filepath.FromSlash(f.Name)
+	clean := filepath.Clean(name)
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || strings.Contains(name, "\\") || f.Mode()&os.ModeSymlink != 0 {
+		return errors.New("unsafe game archive entry")
+	}
+	remaining := maxExpandedArtifactBytes - *expanded
+	if remaining < 0 || f.UncompressedSize64 > uint64(remaining) {
+		return errors.New("game archive exceeds expanded size limit")
+	}
+	target := filepath.Join(stage, clean)
+	if f.FileInfo().IsDir() {
+		return os.MkdirAll(target, 0700)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		return err
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = rc.Close()
+		return err
+	}
+	written, copyErr := io.Copy(out, io.LimitReader(rc, remaining+1))
+	closeInErr := rc.Close()
+	closeOutErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeInErr != nil {
+		return closeInErr
+	}
+	if closeOutErr != nil {
+		return closeOutErr
+	}
+	*expanded += written
+	if *expanded > maxExpandedArtifactBytes {
+		return errors.New("game archive exceeds expanded size limit")
+	}
+	return nil
+}
+
+func (a *Adapter) publishInstall(ctx context.Context, c sdk.ServerContext, parent, stage string, update bool, conf map[string]any, progress func(float64, string)) error {
 	if !update {
 		entries, e := os.ReadDir(c.Directory)
 		if e == nil && len(entries) > 0 {
-			return "", errors.New("install directory must be empty; use import for existing data")
+			return errors.New("install directory must be empty; use import for existing data")
 		}
 		if e != nil && !os.IsNotExist(e) {
-			return "", e
+			return e
 		}
-		if err = writeProperties(stage, conf); err != nil {
-			return "", err
+		if err := applyProperties(stage, conf, false); err != nil {
+			return err
 		}
 		progress(95, "Publishing installation")
-		if err = os.Remove(c.Directory); err != nil && !os.IsNotExist(err) {
-			return "", err
+		if err := os.Remove(c.Directory); err != nil && !os.IsNotExist(err) {
+			return err
 		}
-		if err = os.Rename(stage, c.Directory); err != nil {
-			return "", err
+		if err := os.Rename(stage, c.Directory); err != nil {
+			return err
 		}
 		progress(100, "Installation complete")
-		return version, nil
+		return nil
 	}
 	// Prepare a complete replacement before switching; preserve all existing data.
 	merged, err := os.MkdirTemp(parent, ".bds-merged-")
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer os.RemoveAll(merged)
 	if err = copyTree(ctx, c.Directory, merged, false); err != nil {
-		return "", err
+		return err
 	}
 	if err = copyTree(ctx, stage, merged, true); err != nil {
-		return "", err
+		return err
 	}
 	progress(80, "Preparing replacement")
 	if err = sdk.SwapDirectory(c.Directory, merged); err != nil {
-		return "", err
+		return err
 	}
 	progress(95, "Applying version update")
 	progress(100, "Update complete")
-	return version, nil
+	return nil
 }
-func writeProperties(dir string, conf map[string]any) error {
-	f := &properties.File{}
+
+func applyProperties(dir string, conf map[string]any, requireExisting bool) error {
+	propsPath := filepath.Join(dir, serverPropertiesFile)
+	if requireExisting {
+		if _, err := os.Stat(propsPath); err != nil {
+			return err
+		}
+	}
+	f, err := properties.ParseFile(propsPath)
+	if err != nil {
+		return err
+	}
 	updates := make(map[string]string, len(conf))
-	for k, v := range conf {
-		updates[k] = fmt.Sprintf("%v", v)
+	for key, v := range conf {
+		if key == keyIncludeSnapshots || key == keyTransport {
+			continue
+		}
+		updates[key] = fmt.Sprintf("%v", v)
 	}
 	f.SetMany(updates)
-	return f.WriteAtomic(filepath.Join(dir, "server.properties"))
+	return f.WriteAtomic(propsPath)
 }
 
 func copyTree(ctx context.Context, src, dst string, runtimeOnly bool) error {
@@ -803,7 +1071,7 @@ func copyTree(ctx context.Context, src, dst string, runtimeOnly bool) error {
 				return false
 			}
 			first, _, _ := strings.Cut(rel, "/")
-			return first == "worlds" || first == "behavior_packs" || first == "resource_packs" || first == "server.properties" || first == "allowlist.json" || first == "permissions.json"
+			return first == "worlds" || first == "behavior_packs" || first == "resource_packs" || first == serverPropertiesFile || first == "allowlist.json" || first == "permissions.json"
 		},
 		SymlinkErr:      errors.New("symlink in BDS installation is not supported"),
 		EnsureParentDir: true,
@@ -811,87 +1079,81 @@ func copyTree(ctx context.Context, src, dst string, runtimeOnly bool) error {
 }
 
 func readProperties(dir, version string) (map[string]any, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "server.properties"))
+	propsPath := filepath.Join(dir, serverPropertiesFile)
+	if _, err := os.Stat(propsPath); err != nil {
+		return nil, err
+	}
+	props, err := properties.ParseFile(propsPath)
 	if err != nil {
 		return nil, err
 	}
 	values := map[string]any{}
 	schema := Manifest().Types[0].Configuration.Properties
-	for line := range strings.SplitSeq(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") {
-			continue
+	for key, spec := range schema {
+		val, ok, err := parsePropertyValue(key, spec, props)
+		if err != nil {
+			return nil, err
 		}
-		kv := strings.SplitN(line, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		key := strings.TrimSpace(kv[0])
-		spec, ok := schema[key]
-		if !ok {
-			continue
-		}
-		v := strings.TrimSpace(kv[1])
-		switch spec.Type {
-		case "integer":
-			n, e := strconv.Atoi(v)
-			if e != nil {
-				return nil, fmt.Errorf("invalid imported %s", key)
-			}
-			values[key] = n
-		case "boolean":
-			n, e := strconv.ParseBool(v)
-			if e != nil {
-				return nil, fmt.Errorf("invalid imported %s", key)
-			}
-			values[key] = n
-		default:
-			if key == "server-udp-ports" {
-				if old, ok := values[key].(string); ok && old != "" {
-					v = old + "," + v
-				}
-			}
-			values[key] = v
+		if ok {
+			values[key] = val
 		}
 	}
-	if _, ok := values["transport"]; !ok {
-		values["transport"] = "raknet"
-		doc, _ := os.ReadFile(filepath.Join(dir, "bedrock_server_how_to.html"))
-		if currentNetherNet(version) || strings.Contains(string(doc), "<b>nethernet</b> (default)") {
-			values["transport"] = "nethernet"
+	if _, ok := values[keyTransport]; !ok {
+		values[keyTransport] = inferTransport(dir, version)
+	}
+	allowEmptyUDPPorts := false
+	if values[keyTransport] == transportNetherNet {
+		if raw, ok := values[keyServerUDPPorts].(string); !ok || strings.TrimSpace(raw) == "" {
+			// Import does not mutate ephemeral allocations; require configuration before launch.
+			values[keyServerUDPPorts] = ""
+			allowEmptyUDPPorts = true
 		}
 	}
-	if values["transport"] == "nethernet" {
-		if _, ok := values["server-udp-ports"]; !ok {
-			values["server-udp-ports"] = ""
-		}
-		if strings.TrimSpace(values["server-udp-ports"].(string)) == "" { // Import does not mutate ephemeral allocations; require configuration before launch.
-			values["server-udp-ports"] = "19133-19142"
-			conf, err := configuration(sdk.ServerContext{Configuration: values})
-			if err != nil {
-				return nil, err
-			}
-			conf["server-udp-ports"] = ""
-			return conf, nil
-		}
-	}
-	return configuration(sdk.ServerContext{Configuration: values})
+	return validateConfiguration(sdk.ServerContext{Configuration: values}, allowEmptyUDPPorts)
 }
-func applyProperties(dir string, conf map[string]any) error {
-	path := filepath.Join(dir, "server.properties")
-	if _, err := os.Stat(path); err != nil {
-		return err
+
+func parsePropertyValue(key string, spec sdk.Schema, props *properties.File) (any, bool, error) {
+	if key == keyServerUDPPorts {
+		all := props.GetAll(key)
+		if len(all) == 0 {
+			return nil, false, nil
+		}
+		var nonEmpty []string
+		for _, entry := range all {
+			if entry != "" {
+				nonEmpty = append(nonEmpty, entry)
+			}
+		}
+		return strings.Join(nonEmpty, ","), true, nil
 	}
-	f, err := properties.ParseFile(path)
-	if err != nil {
-		return err
+	raw, ok := props.Get(key)
+	if !ok {
+		return nil, false, nil
 	}
-	updates := make(map[string]string, len(conf))
-	for key, v := range conf {
-		updates[key] = fmt.Sprintf("%v", v)
+	switch spec.Type {
+	case "integer":
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid imported %s", key)
+		}
+		return n, true, nil
+	case "boolean":
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid imported %s", key)
+		}
+		return b, true, nil
+	default:
+		return raw, true, nil
 	}
-	f.SetMany(updates)
-	return f.WriteAtomic(path)
+}
+
+func inferTransport(dir, version string) string {
+	doc, _ := os.ReadFile(filepath.Join(dir, "bedrock_server_how_to.html"))
+	if currentNetherNet(version) || strings.Contains(string(doc), "<b>nethernet</b> (default)") {
+		return transportNetherNet
+	}
+	return transportRakNet
 }
 
 func isLoopbackAddress(raw string) bool {
@@ -907,11 +1169,11 @@ func isLoopbackAddress(raw string) bool {
 }
 
 func syncNetherNetTunnel(req sdk.TunnelSyncRequest) (sdk.TunnelSyncResult, error) {
-	transport := strings.ToLower(strings.TrimSpace(sdk.ConfigString(req.Configuration, "transport", "nethernet")))
-	if transport != "nethernet" || strings.TrimSpace(req.Directory) == "" {
+	transport := strings.ToLower(strings.TrimSpace(sdk.ConfigString(req.Configuration, keyTransport, transportNetherNet)))
+	if transport != transportNetherNet || strings.TrimSpace(req.Directory) == "" {
 		return sdk.TunnelSyncResult{Handled: false}, nil
 	}
-	propsPath := filepath.Join(req.Directory, "server.properties")
+	propsPath := filepath.Join(req.Directory, serverPropertiesFile)
 	if _, err := os.Stat(propsPath); err != nil {
 		return sdk.TunnelSyncResult{Handled: false}, err
 	}
@@ -925,24 +1187,29 @@ func syncNetherNetTunnel(req sdk.TunnelSyncRequest) (sdk.TunnelSyncResult, error
 		localPort = req.Port
 	}
 	if localPort <= 0 {
-		localPort = sdk.ConfigInt(req.Configuration, "server-port", 19132)
+		localPort = sdk.ConfigInt(req.Configuration, keyServerPort, 19132)
 	}
 
 	updates := map[string]string{
 		"server-public-ip": "",
 	}
 	if req.Active && strings.TrimSpace(req.PublicAddress) != "" {
-		updates["server-udp-ports"] = strconv.Itoa(localPort)
-		fileIP, _ := f.Get("server-ip")
-		if isLoopbackAddress(fileIP) || isLoopbackAddress(sdk.ConfigString(req.Configuration, "server-ip", "")) {
-			updates["server-ip"] = ""
+		updates[keyServerUDPPorts] = strconv.Itoa(localPort)
+		fileIP, _ := f.Get(keyServerIP)
+		if isLoopbackAddress(fileIP) || isLoopbackAddress(sdk.ConfigString(req.Configuration, keyServerIP, "")) {
+			updates[keyServerIP] = ""
 		}
 	} else {
-		restored := strings.TrimSpace(sdk.ConfigString(req.Configuration, "server-udp-ports", ""))
+		restored := strings.TrimSpace(sdk.ConfigString(req.Configuration, keyServerUDPPorts, ""))
 		if restored == "" {
 			restored = strconv.Itoa(localPort)
 		}
-		updates["server-udp-ports"] = restored
+		updates[keyServerUDPPorts] = restored
+		if rawIP, hasIP := req.Configuration[keyServerIP]; hasIP {
+			if ip, ok := rawIP.(string); ok {
+				updates[keyServerIP] = strings.TrimSpace(ip)
+			}
+		}
 	}
 
 	f.SetMany(updates)
@@ -953,7 +1220,7 @@ func syncNetherNetTunnel(req sdk.TunnelSyncRequest) (sdk.TunnelSyncResult, error
 }
 
 func entryPoint() string {
-	return sdk.EntryPoint("minecraft-bedrock")
+	return sdk.EntryPoint(ID)
 }
 
 func currentNetherNet(version string) bool {
@@ -970,64 +1237,80 @@ func currentNetherNet(version string) bool {
 	return e == nil && (a > 26 || (a == 26 && b >= 50))
 }
 
+func parsePortRange(v string) ([2]int, error) {
+	bits := strings.Split(v, "-")
+	if len(bits) > 2 {
+		return [2]int{}, errors.New("invalid UDP range")
+	}
+	start, err := strconv.Atoi(bits[0])
+	if err != nil || start < 1 || start > 65535 {
+		return [2]int{}, errors.New("UDP port out of range")
+	}
+	end := start
+	if len(bits) == 2 {
+		end, err = strconv.Atoi(bits[1])
+		if err != nil || end < start || end > 65535 {
+			return [2]int{}, errors.New("invalid UDP range")
+		}
+	}
+	return [2]int{start, end}, nil
+}
+
+func parseUDPEntry(entry string) ([2]int, error) {
+	entry = strings.TrimSpace(entry)
+	local := entry
+	var external string
+	if i := strings.LastIndex(entry, ":"); i >= 0 {
+		local = entry[i+1:]
+		prefix := entry[:i]
+		if j := strings.LastIndex(prefix, ":"); j >= 0 {
+			ip := strings.Trim(prefix[:j], "[]")
+			if net.ParseIP(ip) == nil {
+				return [2]int{}, errors.New("invalid UDP mapping IP")
+			}
+			external = prefix[j+1:]
+		} else {
+			external = prefix
+		}
+	}
+	r, err := parsePortRange(local)
+	if err != nil {
+		return [2]int{}, err
+	}
+	if external != "" {
+		ext, err := parsePortRange(external)
+		if err != nil {
+			return [2]int{}, err
+		}
+		if ext[1]-ext[0] != r[1]-r[0] {
+			return [2]int{}, errors.New("UDP NAT ranges must have equal lengths")
+		}
+	}
+	return r, nil
+}
+
+func rangesOverlap(existing [][2]int, r [2]int) bool {
+	for _, old := range existing {
+		if r[0] <= old[1] && old[0] <= r[1] {
+			return true
+		}
+	}
+	return false
+}
+
 // udpRanges validates the provider port grammar and returns locally allocated intervals.
 func udpRanges(value string) ([][2]int, error) {
 	if strings.TrimSpace(value) == "" {
 		return nil, errors.New("server-udp-ports requires pinned local ports for NetherNet; configure before launch")
 	}
 	var out [][2]int
-	parse := func(v string) ([2]int, error) {
-		bits := strings.Split(v, "-")
-		if len(bits) > 2 {
-			return [2]int{}, errors.New("invalid UDP range")
-		}
-		start, e := strconv.Atoi(bits[0])
-		if e != nil || start < 1 || start > 65535 {
-			return [2]int{}, errors.New("UDP port out of range")
-		}
-		end := start
-		if len(bits) == 2 {
-			end, e = strconv.Atoi(bits[1])
-			if e != nil || end < start || end > 65535 {
-				return [2]int{}, errors.New("invalid UDP range")
-			}
-		}
-		return [2]int{start, end}, nil
-	}
 	for entry := range strings.SplitSeq(value, ",") {
-		entry = strings.TrimSpace(entry)
-		local := entry
-		var external string
-		if i := strings.LastIndex(entry, ":"); i >= 0 {
-			local = entry[i+1:]
-			prefix := entry[:i]
-			if j := strings.LastIndex(prefix, ":"); j >= 0 {
-				ip := strings.Trim(prefix[:j], "[]")
-				if net.ParseIP(ip) == nil {
-					return nil, errors.New("invalid UDP mapping IP")
-				}
-				external = prefix[j+1:]
-			} else {
-				external = prefix
-			}
-		}
-		r, err := parse(local)
+		r, err := parseUDPEntry(entry)
 		if err != nil {
 			return nil, err
 		}
-		if external != "" {
-			ext, err := parse(external)
-			if err != nil {
-				return nil, err
-			}
-			if ext[1]-ext[0] != r[1]-r[0] {
-				return nil, errors.New("UDP NAT ranges must have equal lengths")
-			}
-		}
-		for _, old := range out {
-			if r[0] <= old[1] && old[0] <= r[1] {
-				return nil, errors.New("overlapping local UDP ranges")
-			}
+		if rangesOverlap(out, r) {
+			return nil, errors.New("overlapping local UDP ranges")
 		}
 		out = append(out, r)
 	}
@@ -1050,13 +1333,13 @@ func prepareRestore(r sdk.RestoreContext) (sdk.ProvisionResult, error) {
 		if err != nil {
 			return sdk.ProvisionResult{}, err
 		}
-		for _, key := range []string{"server-port", "server-portv6", "transport", "server-udp-ports", "server-ip", "enable-lan-visibility"} {
+		for _, key := range []string{keyServerPort, keyServerPortV6, keyTransport, keyServerUDPPorts, keyServerIP, keyEnableLANVisibility} {
 			archived[key] = network[key]
 		}
 		if _, err = configuration(sdk.ServerContext{Configuration: archived}); err != nil {
 			return sdk.ProvisionResult{}, err
 		}
-		if err = applyProperties(r.Directory, archived); err != nil {
+		if err = applyProperties(r.Directory, archived, true); err != nil {
 			return sdk.ProvisionResult{}, err
 		}
 		return sdk.ProvisionResult{Version: r.Version, Configuration: archived}, nil

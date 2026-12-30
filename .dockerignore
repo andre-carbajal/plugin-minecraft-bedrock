@@ -1,0 +1,13 @@
+.git
+.github
+.gitignore
+.idea
+.vscode
+bin/
+dist/
+coverage.*
+*.out
+*.test
+*.prof
+*.exe
+minecraft-bedrock

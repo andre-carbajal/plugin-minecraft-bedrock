@@ -7,9 +7,10 @@ import (
 )
 
 func main() {
+	bedrockAdapter := adapter.New()
 	sdk.RunCLI(sdk.CLIOptions{
 		Manifest:    adapter.Manifest,
-		Handle:      adapter.Handle,
+		Handle:      bedrockAdapter.Handle,
 		WriteAssets: iconassets.WriteBedrock,
 		UIFiles:     map[string][]byte{"create.html": adapter.CreationHTML},
 	})

@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,12 +32,14 @@ func call(t *testing.T, a *Adapter, m string, c sdk.ServerContext) (any, error) 
 	}
 	return a.Handle(context.Background(), m, b)
 }
+
 func approved(c sdk.ServerContext) sdk.ServerContext {
 	for _, r := range requirements() {
 		c.Consent = append(c.Consent, sdk.ConsentReceipt{ID: r.ID, Version: r.Version, AcceptedAt: "2026-10-04T00:00:00Z", UserID: "fixture-user"})
 	}
 	return c
 }
+
 func archiveFixture(t *testing.T, entries map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -46,11 +49,16 @@ func archiveFixture(t *testing.T, entries map[string]string) []byte {
 		if e != nil {
 			t.Fatal(e)
 		}
-		w.Write([]byte(v))
+		if _, e = w.Write([]byte(v)); e != nil {
+			t.Fatal(e)
+		}
 	}
-	z.Close()
+	if e := z.Close(); e != nil {
+		t.Fatal(e)
+	}
 	return buf.Bytes()
 }
+
 func fixture(t *testing.T, entries map[string]string) (*Adapter, *int) {
 	t.Helper()
 	archive := archiveFixture(t, entries)
@@ -60,18 +68,19 @@ func fixture(t *testing.T, entries map[string]string) (*Adapter, *int) {
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		if r.URL.Path == "/versions.json" {
-			json.NewEncoder(w).Encode(map[string]any{"release": map[string]any{"latest": "1.0.0", "versions": []string{"1.0.0"}}, "preview": map[string]any{"latest": "", "versions": []string{}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"release": map[string]any{"latest": "1.0.0", "versions": []string{"1.0.0"}}, "preview": map[string]any{"latest": "", "versions": []string{}}})
 			return
 		}
 		if r.URL.Path == "/release/1.0.0/metadata.json" {
-			json.NewEncoder(w).Encode(map[string]any{"version": "1.0.0", "binary": map[string]any{"linux": map[string]string{"url": server.URL + "/bedrock-server-1.0.0.zip", "sha256": hex.EncodeToString(digest[:])}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": "1.0.0", "binary": map[string]any{"linux": map[string]string{"url": server.URL + "/bedrock-server-1.0.0.zip", "sha256": hex.EncodeToString(digest[:])}}})
 			return
 		}
-		w.Write(archive)
+		_, _ = w.Write(archive)
 	}))
 	t.Cleanup(server.Close)
 	return &Adapter{Client: server.Client(), MetadataURL: server.URL + "/versions.json", AllowTestHTTP: true, OS: "linux", Arch: "amd64", Distribution: "ubuntu", DistributionVersion: "22.04"}, &requests
 }
+
 func TestConsentBeforeNetwork(t *testing.T) {
 	a, n := fixture(t, map[string]string{"bedrock_server": "fixture"})
 	_, e := call(t, a, "provision.install", sdk.ServerContext{Directory: t.TempDir()})
@@ -79,6 +88,7 @@ func TestConsentBeforeNetwork(t *testing.T) {
 		t.Fatalf("e=%v requests=%d", e, *n)
 	}
 }
+
 func TestUnsupportedHostBeforeNetwork(t *testing.T) {
 	a, n := fixture(t, map[string]string{"bedrock_server": "fixture"})
 	a.Distribution = "fedora"
@@ -91,10 +101,39 @@ func TestUnsupportedHostBeforeNetwork(t *testing.T) {
 		t.Fatalf("unsupported host did not return its stable safe RPC code: %v", e)
 	}
 }
+
+func TestHostAcceptsThreePartUbuntuVersions(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		wantOK  bool
+	}{
+		{version: "22.04", wantOK: true},
+		{version: "22.04.1", wantOK: true},
+		{version: "22.04.5", wantOK: true},
+		{version: "24.04.2", wantOK: true},
+		{version: "22.03.9", wantOK: false},
+		{version: "20.04.6", wantOK: false},
+		{version: "22.04.bad", wantOK: false},
+		{version: "22", wantOK: false},
+	} {
+		a := &Adapter{OS: "linux", Arch: "amd64", Distribution: "ubuntu", DistributionVersion: tc.version}
+		err := a.host()
+		if tc.wantOK && err != nil {
+			t.Fatalf("expected Ubuntu %s to be accepted, got %v", tc.version, err)
+		}
+		if !tc.wantOK && err == nil {
+			t.Fatalf("expected Ubuntu %s to be rejected", tc.version)
+		}
+	}
+}
+
 func TestInstallPlanAndUpdatePreserveData(t *testing.T) {
-	a, _ := fixture(t, map[string]string{"bedrock_server": "#!/bin/sh\necho Server started\n", "server.properties": "provider-default"})
+	a, _ := fixture(t, map[string]string{
+		"bedrock_server":    "#!/bin/sh\necho Server started\n",
+		"server.properties": "# BDS default header\nserver-port=19132\ncustom-bds-flag=true\n",
+	})
 	dir := filepath.Join(t.TempDir(), "server")
-	c := approved(sdk.ServerContext{Directory: dir, Configuration: map[string]any{"server-port": float64(19200)}})
+	c := approved(sdk.ServerContext{Directory: dir, Configuration: map[string]any{"server-port": float64(19200), "includeSnapshots": false, "transport": "nethernet"}})
 	v, e := call(t, a, "provision.install", c)
 	if e != nil {
 		t.Fatal(e)
@@ -102,6 +141,18 @@ func TestInstallPlanAndUpdatePreserveData(t *testing.T) {
 	if v.(sdk.ProvisionResult).Version != "1.0.0" {
 		t.Fatal(v)
 	}
+	propsBytes, e := os.ReadFile(filepath.Join(dir, "server.properties"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	propsContent := string(propsBytes)
+	if !strings.Contains(propsContent, "# BDS default header") || !strings.Contains(propsContent, "custom-bds-flag=true") {
+		t.Fatalf("clean install did not preserve existing server.properties comments/keys: %s", propsContent)
+	}
+	if strings.Contains(propsContent, "includeSnapshots=") || strings.Contains(propsContent, "transport=") {
+		t.Fatalf("plugin internal keys leaked into server.properties: %s", propsContent)
+	}
+
 	v, e = call(t, a, "execution.plan", c)
 	if e != nil {
 		t.Fatal(e)
@@ -122,37 +173,67 @@ func TestInstallPlanAndUpdatePreserveData(t *testing.T) {
 	if e != nil || !strings.Contains(string(out), "Server started") {
 		t.Fatalf("%s %v", out, e)
 	}
-	os.MkdirAll(filepath.Join(dir, "worlds", "world"), 0700)
-	os.WriteFile(filepath.Join(dir, "worlds", "world", "data"), []byte("original"), 0600)
-	os.WriteFile(filepath.Join(dir, "server.properties"), []byte("level-name=world\n"), 0600)
+	if e = os.MkdirAll(filepath.Join(dir, "worlds", "world"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(dir, "worlds", "world", "data"), []byte("original"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(dir, "server.properties"), []byte("level-name=world\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
 	if _, e = call(t, a, "provision.update", c); e != nil {
 		t.Fatal(e)
 	}
 	for _, rel := range []string{"worlds/world/data", "server.properties"} {
-		b, e := os.ReadFile(filepath.Join(dir, rel))
-		if e != nil || !strings.Contains(string(b), map[string]string{"worlds/world/data": "original", "server.properties": "level-name=world"}[rel]) {
-			t.Fatalf("%s %s %v", rel, b, e)
+		b, readErr := os.ReadFile(filepath.Join(dir, rel))
+		if readErr != nil || !strings.Contains(string(b), map[string]string{"worlds/world/data": "original", "server.properties": "level-name=world"}[rel]) {
+			t.Fatalf("%s %s %v", rel, b, readErr)
 		}
 	}
 }
+
 func TestArchiveTraversalAndFailedUpdatePreserve(t *testing.T) {
 	a, _ := fixture(t, map[string]string{"../escape": "bad", "bedrock_server": "fixture"})
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "bedrock_server"), []byte("original"), 0700)
+	if err := os.WriteFile(filepath.Join(dir, "bedrock_server"), []byte("original"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	_, e := call(t, a, "provision.update", approved(sdk.ServerContext{Directory: dir}))
 	if e == nil {
 		t.Fatal("unsafe archive accepted")
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, "bedrock_server"))
+	b, err := os.ReadFile(filepath.Join(dir, "bedrock_server"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(b) != "original" {
 		t.Fatal(string(b))
 	}
 }
+
+func TestExtractZipEntryEnforcesExpandedSizeLimit(t *testing.T) {
+	archive := archiveFixture(t, map[string]string{"payload.txt": "0123456789"})
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expanded := maxExpandedArtifactBytes - 5
+	err = extractZipEntry(zr.File[0], t.TempDir(), &expanded)
+	if err == nil || !strings.Contains(err.Error(), "expanded size limit") {
+		t.Fatalf("expected expanded size limit error, got %v", err)
+	}
+}
+
 func TestImportDoesNotRewrite(t *testing.T) {
 	a, _ := fixture(t, nil)
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "bedrock_server"), []byte("fixture"), 0700)
-	os.WriteFile(filepath.Join(dir, "server.properties"), []byte("custom=value\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "bedrock_server"), []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "server.properties"), []byte("custom=value\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	worldFile := filepath.Join(dir, "worlds", "existing", "level.dat")
 	if err := os.MkdirAll(filepath.Dir(worldFile), 0700); err != nil {
 		t.Fatal(err)
@@ -164,7 +245,10 @@ func TestImportDoesNotRewrite(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, "server.properties"))
+	b, err := os.ReadFile(filepath.Join(dir, "server.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(b) != "custom=value\n" {
 		t.Fatal(string(b))
 	}
@@ -172,6 +256,7 @@ func TestImportDoesNotRewrite(t *testing.T) {
 		t.Fatalf("import changed existing world: %q %v", b, e)
 	}
 }
+
 func TestLANBindingsAndOmittedCapabilities(t *testing.T) {
 	conf, e := configuration(sdk.ServerContext{Configuration: map[string]any{"transport": "raknet", "enable-lan-visibility": true, "server-port": float64(19200), "server-portv6": float64(19201)}})
 	if e != nil {
@@ -180,9 +265,9 @@ func TestLANBindingsAndOmittedCapabilities(t *testing.T) {
 	if len(endpoints(conf)) != 4 {
 		t.Fatal(endpoints(conf))
 	}
-	cap := Manifest().Types[0].Capabilities
-	if cap.Players || cap.Addons {
-		t.Fatal(cap)
+	caps := Manifest().Types[0].Capabilities
+	if caps.Players || caps.Addons {
+		t.Fatal(caps)
 	}
 }
 
@@ -208,6 +293,7 @@ func TestGameplayAndPerformanceBedrockSettingsValidation(t *testing.T) {
 		t.Fatal("expected out-of-range tick-distance to be rejected")
 	}
 }
+
 func TestManifestDeclaresOnlyVerifiedProviderHost(t *testing.T) {
 	want := []sdk.Platform{
 		{OS: "linux", Arch: "amd64", Distribution: "ubuntu", MinVersion: "22.04"},
@@ -226,6 +312,25 @@ func TestManifestDeclaresOnlyVerifiedProviderHost(t *testing.T) {
 	if len(Manifest().UI) != 1 || Manifest().UI[0].Scope != "create" || Manifest().UI[0].TypeID != ID || Manifest().UI[0].Path != "create.html" || len(Manifest().Operations) != 1 || Manifest().Operations[0].Permission != "admin" {
 		t.Fatalf("Bedrock creation contribution missing: %+v", Manifest())
 	}
+}
+
+func TestConcurrentRPCHandleSafety(t *testing.T) {
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := Handle(context.Background(), "handshake", nil)
+			if err != nil {
+				t.Errorf("concurrent handshake failed: %v", err)
+				return
+			}
+			if res.(sdk.Manifest).ID != ID {
+				t.Errorf("unexpected manifest ID: %v", res)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestProvisionResolvesHistoricalReleaseAndOptInPreviewMetadata(t *testing.T) {
@@ -264,11 +369,11 @@ func TestProvisionResolvesHistoricalReleaseAndOptInPreviewMetadata(t *testing.T)
 		{version: "1.3.0-preview.1", wantPath: "/preview/1.3.0-preview.1/metadata.json", includeSnapshots: true},
 	} {
 		dir := filepath.Join(t.TempDir(), "server")
-		configuration := map[string]any{}
+		cfg := map[string]any{}
 		if tc.includeSnapshots {
-			configuration["includeSnapshots"] = true
+			cfg["includeSnapshots"] = true
 		}
-		result, err := call(t, a, "provision.install", approved(sdk.ServerContext{Directory: dir, Version: tc.version, Configuration: configuration}))
+		result, err := call(t, a, "provision.install", approved(sdk.ServerContext{Directory: dir, Version: tc.version, Configuration: cfg}))
 		if err != nil {
 			t.Fatalf("install %s: %v", tc.version, err)
 		}
@@ -330,7 +435,10 @@ func TestOfficialArtifactURLAndRedirectAllowlist(t *testing.T) {
 	if err := officialArtifactURL("https://www.minecraft.net/bedrockdedicatedserver/bin-linux-preview/bedrock-server-1.27.0.1.zip", "linux", true); err != nil {
 		t.Fatal(err)
 	}
-	attacker, _ := url.Parse("https://attacker.example/archive.zip")
+	attacker, err := url.Parse("https://attacker.example/archive.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if (&Adapter{}).allowedURL(attacker, artifactHosts()) {
 		t.Fatal("artifact redirect to arbitrary host was allowed")
 	}
@@ -351,6 +459,7 @@ func TestRequestedVersionAndProviderResponseBounds(t *testing.T) {
 		t.Fatalf("oversized provider response was accepted: %v", err)
 	}
 }
+
 func TestUnsupportedOptionalQueriesAreNotAdvertisedOrServed(t *testing.T) {
 	a, _ := fixture(t, nil)
 	capabilities := Manifest().Types[0].Capabilities
@@ -363,6 +472,7 @@ func TestUnsupportedOptionalQueriesAreNotAdvertisedOrServed(t *testing.T) {
 		}
 	}
 }
+
 func TestBackupPolicySelectsBedrockDataWithoutLiveConsistencyHooks(t *testing.T) {
 	a, _ := fixture(t, nil)
 	result, err := call(t, a, "backup.policy", sdk.ServerContext{Directory: t.TempDir(), Status: "STOPPED"})
@@ -377,6 +487,7 @@ func TestBackupPolicySelectsBedrockDataWithoutLiveConsistencyHooks(t *testing.T)
 		t.Fatalf("stopped-only Bedrock backups must not claim live hooks: %+v", policy)
 	}
 }
+
 func TestInvalidConfiguration(t *testing.T) {
 	for _, conf := range []map[string]any{{"server-port": 0}, {"server-port": 1.5}, {"level-name": "../world"}, {"server-name": "bad\nkey=value"}, {"gamemode": "invalid"}} {
 		if _, e := configuration(sdk.ServerContext{Configuration: conf}); e == nil {
@@ -384,18 +495,22 @@ func TestInvalidConfiguration(t *testing.T) {
 		}
 	}
 }
+
 func TestCancellation(t *testing.T) {
 	a, n := fixture(t, map[string]string{"bedrock_server": "fixture"})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	b, _ := json.Marshal(approved(sdk.ServerContext{Directory: t.TempDir()}))
+	b, err := json.Marshal(approved(sdk.ServerContext{Directory: t.TempDir()}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, e := a.Handle(ctx, "provision.install", b); e == nil || *n != 0 {
 		t.Fatalf("%v %d", e, *n)
 	}
 }
 
-func TestProviderFailureLeavesFreshInstallUnpublished(t *testing.T) {
-	var requests atomic.Int32
+func newFailingArtifactServer(t *testing.T, requests *atomic.Int32) *httptest.Server {
+	t.Helper()
 	var provider *httptest.Server
 	provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -407,56 +522,66 @@ func TestProviderFailureLeavesFreshInstallUnpublished(t *testing.T) {
 		default:
 			http.Error(w, "fixture unavailable", http.StatusServiceUnavailable)
 		}
-		if r.URL.Path == "/versions.json" || r.URL.Path == "/release/1.0.0/metadata.json" {
-			return
-		}
 	}))
-	defer provider.Close()
+	t.Cleanup(provider.Close)
+	return provider
+}
+
+func TestProviderFailureLeavesFreshInstallUnpublished(t *testing.T) {
+	var requests atomic.Int32
+	provider := newFailingArtifactServer(t, &requests)
 	a := &Adapter{Client: provider.Client(), MetadataURL: provider.URL + "/versions.json", AllowTestHTTP: true, OS: "linux", Arch: "amd64", Distribution: "ubuntu", DistributionVersion: "22.04"}
-	parent := t.TempDir()
-	dir := filepath.Join(parent, "server")
-	_, err := call(t, a, "provision.install", approved(sdk.ServerContext{Directory: dir}))
-	if err == nil || !strings.Contains(err.Error(), "provider HTTP 503") {
-		t.Fatalf("expected provider failure, got %v", err)
-	}
-	if got := requests.Load(); got != 3 {
-		t.Fatalf("expected catalog, version metadata and artifact requests, got %d", got)
-	}
-	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("failed provider install published a directory: %v", err)
-	}
-	entries, err := os.ReadDir(parent)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("failed provider install left staged data: %#v %v", entries, err)
-	}
-	serverDir := filepath.Join(parent, "existing")
-	worldFile := filepath.Join(serverDir, "worlds", "original", "level.dat")
-	if err := os.MkdirAll(filepath.Dir(worldFile), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(worldFile, []byte("original world"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(serverDir, "server.properties"), []byte("level-name=original\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	_, err = call(t, a, "provision.update", approved(sdk.ServerContext{Directory: serverDir}))
-	if err == nil || !strings.Contains(err.Error(), "provider HTTP 503") {
-		t.Fatalf("expected provider update failure, got %v", err)
-	}
-	if got := requests.Load(); got != 6 {
-		t.Fatalf("expected two catalog/metadata/artifact request groups, got %d", got)
-	}
-	entries, err = os.ReadDir(parent)
-	if err != nil || len(entries) != 1 || entries[0].Name() != "existing" {
-		t.Fatalf("provider update failure left staging data: %#v %v", entries, err)
-	}
-	if b, err := os.ReadFile(worldFile); err != nil || string(b) != "original world" {
-		t.Fatalf("provider update failure changed world: %q %v", b, err)
-	}
-	if b, err := os.ReadFile(filepath.Join(serverDir, "server.properties")); err != nil || string(b) != "level-name=original\n" {
-		t.Fatalf("provider update failure changed settings: %q %v", b, err)
-	}
+
+	t.Run("fresh install", func(t *testing.T) {
+		parent := t.TempDir()
+		dir := filepath.Join(parent, "server")
+		_, err := call(t, a, "provision.install", approved(sdk.ServerContext{Directory: dir}))
+		if err == nil || !strings.Contains(err.Error(), "provider HTTP 503") {
+			t.Fatalf("expected provider failure, got %v", err)
+		}
+		if got := requests.Load(); got != 3 {
+			t.Fatalf("expected catalog, version metadata and artifact requests, got %d", got)
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed provider install published a directory: %v", err)
+		}
+		entries, err := os.ReadDir(parent)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("failed provider install left staged data: %#v %v", entries, err)
+		}
+	})
+
+	t.Run("update preserves existing data", func(t *testing.T) {
+		parent := t.TempDir()
+		serverDir := filepath.Join(parent, "existing")
+		worldFile := filepath.Join(serverDir, "worlds", "original", "level.dat")
+		if err := os.MkdirAll(filepath.Dir(worldFile), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(worldFile, []byte("original world"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(serverDir, "server.properties"), []byte("level-name=original\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := call(t, a, "provision.update", approved(sdk.ServerContext{Directory: serverDir}))
+		if err == nil || !strings.Contains(err.Error(), "provider HTTP 503") {
+			t.Fatalf("expected provider update failure, got %v", err)
+		}
+		if got := requests.Load(); got != 6 {
+			t.Fatalf("expected two catalog/metadata/artifact request groups, got %d", got)
+		}
+		entries, err := os.ReadDir(parent)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "existing" {
+			t.Fatalf("provider update failure left staging data: %#v %v", entries, err)
+		}
+		if b, err := os.ReadFile(worldFile); err != nil || string(b) != "original world" {
+			t.Fatalf("provider update failure changed world: %q %v", b, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(serverDir, "server.properties")); err != nil || string(b) != "level-name=original\n" {
+			t.Fatalf("provider update failure changed settings: %q %v", b, err)
+		}
+	})
 }
 
 func TestProviderCancellationReportsCorrelatedProgressAndLeavesNoStage(t *testing.T) {
@@ -573,9 +698,12 @@ func TestNetherNetEndpointsAndPortMapping(t *testing.T) {
 		}
 	}
 }
+
 func TestImportTransportDefaultsPreserved(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "server.properties"), []byte("server-port=19142\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "server.properties"), []byte("server-port=19142\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	old, e := readProperties(dir, "1.21.1")
 	if e != nil || old["transport"] != "raknet" {
 		t.Fatalf("%v %v", old, e)
@@ -587,7 +715,10 @@ func TestImportTransportDefaultsPreserved(t *testing.T) {
 	if _, e = configuration(sdk.ServerContext{Configuration: current}); e == nil {
 		t.Fatal("ephemeral imported ports silently declared pinned")
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, "server.properties"))
+	b, err := os.ReadFile(filepath.Join(dir, "server.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(b) != "server-port=19142\n" {
 		t.Fatal("import modified file")
 	}
@@ -595,7 +726,9 @@ func TestImportTransportDefaultsPreserved(t *testing.T) {
 
 func TestRepeatedUDPMappingsConsolidateWithoutRewriteOnImport(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "server.properties"), []byte("transport=nethernet\nserver-udp-ports=19143\nserver-udp-ports=19145-19146\nunknown=keep\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "server.properties"), []byte("transport=nethernet\nserver-udp-ports=19143\nserver-udp-ports=19145-19146\nunknown=keep\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	conf, e := readProperties(dir, "1.26.52.3")
 	if e != nil {
 		t.Fatal(e)
@@ -603,10 +736,13 @@ func TestRepeatedUDPMappingsConsolidateWithoutRewriteOnImport(t *testing.T) {
 	if conf["server-udp-ports"] != "19143,19145-19146" {
 		t.Fatal(conf)
 	}
-	if e = applyProperties(dir, conf); e != nil {
+	if e = applyProperties(dir, conf, true); e != nil {
 		t.Fatal(e)
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, "server.properties"))
+	b, err := os.ReadFile(filepath.Join(dir, "server.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Count(string(b), "server-udp-ports=") != 1 || !strings.Contains(string(b), "unknown=keep") {
 		t.Fatal(string(b))
 	}
@@ -616,9 +752,14 @@ func TestRestorePreparePreservesTargetNetworkAndArchivedWorld(t *testing.T) {
 	a, n := fixture(t, nil)
 	dir := t.TempDir()
 	original := "server-port=19132\nserver-portv6=19133\ntransport=raknet\nlevel-name=Archived World\ndifficulty=hard\nunknown=keep\n"
-	os.WriteFile(filepath.Join(dir, "server.properties"), []byte(original), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "server.properties"), []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
 	r := sdk.RestoreContext{Directory: dir, Status: "STOPPED", Version: "1.26.52.3", TargetConfiguration: map[string]any{"transport": "nethernet", "server-port": float64(19142), "server-udp-ports": "19143", "server-ip": "127.0.0.1", "enable-lan-visibility": false}}
-	b, _ := json.Marshal(r)
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
 	v, e := a.Handle(context.Background(), "restore.prepare", b)
 	if e != nil {
 		t.Fatal(e)
@@ -627,12 +768,18 @@ func TestRestorePreparePreservesTargetNetworkAndArchivedWorld(t *testing.T) {
 	if result.Version != "1.26.52.3" || result.Configuration["level-name"] != "Archived World" || result.Configuration["difficulty"] != "hard" || result.Configuration["server-port"] != 19142 || result.Configuration["transport"] != "nethernet" || *n != 0 {
 		t.Fatalf("%+v requests%d", result, *n)
 	}
-	out, _ := os.ReadFile(filepath.Join(dir, "server.properties"))
+	out, err := os.ReadFile(filepath.Join(dir, "server.properties"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(string(out), "unknown=keep") || !strings.Contains(string(out), "server-udp-ports=19143") {
 		t.Fatal(string(out))
 	}
 	r.Status = "RUNNING"
-	b, _ = json.Marshal(r)
+	b, err = json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, e = a.Handle(context.Background(), "restore.prepare", b); e == nil {
 		t.Fatal("running restore allowed")
 	}

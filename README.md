@@ -9,8 +9,6 @@ Official Minecraft Bedrock Dedicated Server (BDS) game plugin for [NaviServer](h
 
 ## Development
 
-> **Note:** Until `github.com/andre-carbajal/naviserver-plugin-sdk v1.0.0` is published on GitHub, `go.mod` includes a local `replace` directive pointing to `../naviserver-plugin-sdk`. Remove that directive before tagging the first public release.
-
 ### Test & Vet
 
 ```bash

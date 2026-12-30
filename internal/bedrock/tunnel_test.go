@@ -84,12 +84,12 @@ func TestTunnelDescribeAndSync(t *testing.T) {
 		t.Fatalf("expected loopback server-ip cleared, got %q", v)
 	}
 
-	// Deactivate restores configured range
+	// Deactivate restores configured range and server-ip
 	syncOff, _ := json.Marshal(sdk.TunnelSyncRequest{
 		ServerContext: sdk.ServerContext{
 			Directory:     dir,
 			Port:          19132,
-			Configuration: map[string]any{"transport": "nethernet", "server-udp-ports": "19133-19142"},
+			Configuration: map[string]any{"transport": "nethernet", "server-udp-ports": "19133-19142", "server-ip": "127.0.0.1"},
 		},
 		Provider:  "playit",
 		Active:    false,
@@ -104,5 +104,8 @@ func TestTunnelDescribeAndSync(t *testing.T) {
 	}
 	if v, _ := f.Get("server-udp-ports"); v != "19133-19142" {
 		t.Fatalf("expected restored server-udp-ports=19133-19142, got %q", v)
+	}
+	if v, _ := f.Get("server-ip"); v != "127.0.0.1" {
+		t.Fatalf("expected restored server-ip=127.0.0.1, got %q", v)
 	}
 }

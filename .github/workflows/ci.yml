@@ -25,8 +25,17 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Run tests
-        run: go test -count=1 ./...
+        run: go test -race -count=1 ./...
 
       - name: Run vet
         run: go vet ./...
