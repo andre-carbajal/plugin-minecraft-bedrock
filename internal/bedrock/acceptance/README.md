@@ -1,6 +1,6 @@
 # Bedrock acceptance (plugin-package acceptance in progress)
 
-Synthetic ZIP/process fixtures do not substitute for provider or game acceptance. `minecraft-bedrock` does not bundle provider binaries. The real BDS execution below used NaviServer's recipe executor, not the Bedrock plugin package; do not treat it as plugin-package acceptance.
+Synthetic ZIP/process fixtures do not substitute for provider or game acceptance. `minecraft-bedrock` does not bundle provider binaries.
 
 ## Provider facts rechecked 2026-10-25
 
@@ -10,8 +10,8 @@ Synthetic ZIP/process fixtures do not substitute for provider or game acceptance
 - The [26.50 official changelog](https://feedback.minecraft.net/hc/en-us/articles/48826825649933-Minecraft-Bedrock-Edition-26-50-Changelog-Wilderness-Bound) says NetherNet is now the default dedicated-server transport. The exact downloaded archive's `bedrock_server_how_to.html` (Transport section) says NetherNet uses a dual-stack TCP signaling socket on `server-port` and separate UDP gameplay ports from `server-udp-ports`; the [Mojang NetherNet guide](https://mojang.github.io/bedrock-protocol-docs/guides/nether-net-onboarding-guide/) describes HTTP signaling followed by direct WebRTC data-channel traffic.
 - The [Minecraft EULA](https://www.minecraft.net/en-us/eula) incorporates the [Microsoft Services Agreement](https://www.microsoft.com/en-us/servicesagreement) and restricts redistribution/misleading official endorsement. The owner explicitly accepted the EULA/MSA for the temporary BDS run. Do not distribute provider binaries.
 - The adapter requires explicit EULA and Microsoft Privacy Statement consent receipts before it requests provider metadata/artifacts; the [Privacy Statement](https://privacy.microsoft.com/privacystatement) is a separate interaction. With `online-mode=true`, players must authenticate to Xbox Live; with `allow-list=true`, the administrator must also add their exact gamertag. Neither authentication nor an allow-list bypass is provided by the plugin.
-- BDS `1.26.52.3` ran as a native `x86_64` process in Ubuntu `22.04.5` LTS under rootless Podman on Fedora 44 `x86_64`. The container had no Java executable; `ldd` resolved the native system dependencies (`libc`, `libm`, `libgcc_s`, `libpthread`, `libdl`, `librt`, and the x86_64 dynamic loader) without a missing-library entry. This is one tested recipe-executor host combination, not proof the Bedrock plugin package works there or that Windows works.
-- The official [`/save` command reference](https://learn.microsoft.com/en-us/minecraft/creator/commands/commands/save?view=minecraft-bedrock-stable) describes save/hold/resume controls, but the adapter has no verified online snapshot integration. Common backups remain STOPPED-only with no live game process. In the separate recipe-path acceptance, the owner reported joining, changing a block, then reconnecting after stop/start and confirming persistence. This is not Bedrock-plugin-package acceptance; no independent client trace, package-path gameplay, live backup/restore or restored-world playability has been verified.
+- BDS `1.26.52.3` ran as a native `x86_64` process in Ubuntu `22.04.5` LTS under rootless Podman on Fedora 44 `x86_64`. The container had no Java executable; `ldd` resolved the native system dependencies (`libc`, `libm`, `libgcc_s`, `libpthread`, `libdl`, `librt`, and the x86_64 dynamic loader) without a missing-library entry. This is one tested host combination, not proof the Bedrock plugin package works there or that Windows works.
+- The official [`/save` command reference](https://learn.microsoft.com/en-us/minecraft/creator/commands/commands/save?view=minecraft-bedrock-stable) describes save/hold/resume controls, but the adapter has no verified online snapshot integration. Common backups remain STOPPED-only with no live game process. No independent client trace, package-path gameplay, live backup/restore or restored-world playability has been verified.
 
 ## Version catalog integration (2026-11-02)
 
@@ -48,7 +48,7 @@ Use Ubuntu 22.04+ amd64 until a Windows plugin-package smoke test is recorded, w
 
 ## Current remaining acceptance boundaries (2026-10-27)
 
-TC-031 now passes for the Bedrock plugin package’s Ubuntu 22.04/amd64 install/import, provider download, no-Java execution, networking configuration, common services, crash recovery, stop and backup/restore scope. The test used explicit consent receipts rather than the production consent screen, and it published no ports. Remaining evidence is an external Bedrock client gameplay/player-persistence test through the plugin package, restored-world playability with a client, and a Windows package smoke test before advertising Windows support. Do not infer these from the recipe-path owner report or this loopback/container acceptance.
+TC-031 now passes for the Bedrock plugin package’s Ubuntu 22.04/amd64 install/import, provider download, no-Java execution, networking configuration, common services, crash recovery, stop and backup/restore scope. The test used explicit consent receipts rather than the production consent screen, and it published no ports. Remaining evidence is an external Bedrock client gameplay/player-persistence test through the plugin package, restored-world playability with a client, and a Windows package smoke test before advertising Windows support. Do not infer these from this loopback/container acceptance.
 
 ## Current transport correction (2026-10-04)
 
